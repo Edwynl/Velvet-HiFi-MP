@@ -1,5 +1,9 @@
 # Velvet Remote Bridge — Validation
 
+## 0.1.14 — mobile resume / cast diagnostics
+
+See REVIEW_0.1.14.md for scoped results and physical-validation limits.
+
 ## Codex acceptance delivery — 2026-11-15
 
 Independent scoped review and fresh results: see REVIEW_2026-11-15.md.

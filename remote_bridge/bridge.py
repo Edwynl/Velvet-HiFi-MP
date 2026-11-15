@@ -65,6 +65,7 @@ MAX_SSDP_LOCATIONS = 32
 # Velvet's UI gives /api/zones 8 s: SSDP replies plus description fetches,
 # all of them, stay within this.
 SCAN_BUDGET = 5.0
+DEVICE_CACHE_TTL = 180.0  # tolerate missed UDP replies, but expire disconnected devices
 SSDP_WINDOW = 2.0
 # Connect plus response headers from the parent, for a media request.
 MEDIA_OPEN_TIMEOUT = 15
@@ -431,6 +432,7 @@ class Bridge:
     def __init__(self, cfg: BridgeConfig):
         self.cfg = cfg
         self.devices: dict[str, Renderer] = {}
+        self.device_seen: dict[str, float] = {}
         self.grants: dict[str, MediaGrant] = {}
         self.last_track: dict[str, int] = {}
         self.cast_results: dict[tuple[str, str], dict[str, Any] | None] = {}
@@ -716,10 +718,19 @@ class Bridge:
             LOG.warning('UPnP discovery error: %s', exc)
         finally:
             with self.lock:
-                # Keep stale items briefly if scan fails due to network hiccup.
-                if found:
-                    self.devices = found
-                self.last_scan = time.monotonic()
+                # SSDP is lossy: finding a TV does not mean the EXN100 went
+                # offline. Retain each validated endpoint for a bounded grace
+                # period, including when a scan returns only some devices.
+                now = time.monotonic()
+                for udn in self.devices:
+                    self.device_seen.setdefault(udn, now)
+                self.devices.update(found)
+                self.device_seen.update({udn: now for udn in found})
+                for udn in list(self.devices):
+                    if now - self.device_seen[udn] >= DEVICE_CACHE_TTL:
+                        self.devices.pop(udn, None)
+                        self.device_seen.pop(udn, None)
+                self.last_scan = now
                 cached = list(self.devices.values())
             self.scan_lock.release()
         return sorted(cached, key=lambda d: (self.cfg.preferred_renderer.lower() not in d.name.lower(), d.name.lower()))
@@ -806,9 +817,16 @@ class Bridge:
             else:
                 data = self.upnp_post_cancellable(device.control_url, body.encode('utf-8'), headers, timeout, cancel)
             if b'<Fault' in data or b':Fault>' in data or b'<faultcode>' in data:
+                LOG.warning('Renderer %s rejected %s (SOAP Fault)', device.name, action)
                 return None
             return data
-        except (HTTPError, URLError, TimeoutError, OSError, HTTPFailure) as exc:
+        except HTTPError as exc:
+            # Log status/action only: SOAP bodies and media URIs may contain
+            # short-lived playback grants and must not appear in diagnostics.
+            LOG.warning('Renderer %s rejected %s (HTTP %s)', device.name, action, exc.code)
+            exc.close()
+            return None
+        except (URLError, TimeoutError, OSError, HTTPFailure) as exc:
             LOG.warning('Renderer %s rejected %s (%s)', device.name, action, type(exc).__name__)
             return None
 
@@ -1051,6 +1069,8 @@ class Bridge:
         revision `queue` was taken from) the bridge's own advance to the next."""
         grant = None
         set_uri_accepted = False
+        started = time.monotonic()
+        LOG.info('Cast starting: renderer=%s track=%s', device.name, track_id)
         try:
             track = self.upstream_json(f'/api/tracks/{track_id}', credential)
             ext = str(track.get('format') or '').lower().lstrip('.')
@@ -1116,6 +1136,8 @@ class Bridge:
                         self.grants.pop(grant.token, None)
                     result = {'success': False, 'transport': 'failed',
                               'error': f'{device.name} rejected the stream URL'}
+                    LOG.warning('Cast failed: renderer=%s track=%s stage=SetAVTransportURI elapsed=%.1fs',
+                                device.name, track_id, time.monotonic() - started)
                     self._store_result(udn, rid, result)
                     return result
                 # A Pause sent after this cast may already have run (it did not
@@ -1141,6 +1163,8 @@ class Bridge:
                                         queue or QueueSpec((track_id,), 0, 'none'), auto=expect_token is not None,
                                         duration=float(track.get('duration') or 0))
                 result = self._play_result(transport, sought)
+                LOG.info('Cast finished: renderer=%s track=%s transport=%s elapsed=%.1fs',
+                         device.name, track_id, transport, time.monotonic() - started)
                 self._store_result(udn, rid, result)
                 return result
         except HTTPFailure as exc:

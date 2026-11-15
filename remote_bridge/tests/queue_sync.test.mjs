@@ -51,6 +51,8 @@ function page({ queue = [5, 6, 7], index = 0, current = 5, casting = true, sessi
   const calls = [];
   const played = [];
   const zones = [];
+  const listeners = {};
+  const listen = (type, handler) => { (listeners[type] ||= []).push(handler); };
   bridge = bridge || new FakeBridge(session);
   const state = {
     queue: queue.map(id => ({ id, title: `T${id}`, artist_name: 'A' })),
@@ -80,8 +82,9 @@ function page({ queue = [5, 6, 7], index = 0, current = 5, casting = true, sessi
     showToast(message) { context.toasts.push(message); },
     toasts: [],
     location: { href: 'http://100.80.1.2:8877/', origin: 'http://100.80.1.2:8877' },
-    document: { visibilityState: 'visible', addEventListener() {}, getElementById: id => elements[id] || null },
-    addEventListener() {},
+    document: { visibilityState: 'visible', addEventListener: listen, getElementById: id => elements[id] || null },
+    addEventListener: listen,
+    emit: async type => { await Promise.all((listeners[type] || []).map(handler => handler())); },
     setInterval() {},
     // fastTimers: the script's long waits (its request timeout) take 5 ms.
     setTimeout: fastTimers ? (fn, ms, ...args) => setTimeout(fn, ms >= 1000 ? 5 : ms, ...args) : setTimeout,
@@ -597,6 +600,34 @@ test('a reattached long queue loads the current track first and only those aroun
   assert.ok(fetched.every(id => id >= 1996 && id <= 2041));
   assert.equal(state.queue[2040].title, 'Full 2041');
   assert.equal(state.queue[3000].placeholder, true);
+});
+
+for (const event of ['visibilitychange', 'pageshow', 'online']) {
+  test(`${event}: same-track session restores polling and confirmed state without recasting`, async () => {
+    const { api, context, state, casts } = page({ session: { ...advanced, track_id: 5, queue_index: 0 } });
+    await api.sync();
+    context.polling = false;
+    state.playing = false;
+    state.castPlaybackUnverified = true;
+    await context.emit(event);
+    assert.equal(context.polling, true);
+    assert.equal(state.playing, true);
+    assert.equal(state.castPlaybackUnverified, false);
+    assert.equal(casts().length, 0);
+  });
+}
+
+test('resume preserves an explicit pending control and retries reconciliation afterwards', async () => {
+  const { api, context, state, casts } = page({ session: { ...advanced, track_id: 5, queue_index: 0 } });
+  await api.sync();
+  context.polling = false;
+  state.castControlPending = 'Pause';
+  await context.emit('pageshow');
+  assert.equal(context.polling, false);
+  state.castControlPending = null;
+  await api.sync();
+  assert.equal(context.polling, true);
+  assert.equal(casts().length, 0);
 });
 
 test('loading stops when the page moves to another queue', async () => {

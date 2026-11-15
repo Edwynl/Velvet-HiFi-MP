@@ -2,7 +2,9 @@
 
 **用途：** 父母家的 Velvet 是唯一音乐服务器、唯一搜索索引和唯一 FLAC 文件所在地。你家 Windows 只运行这个轻量 Bridge；iPhone 打开 Bridge 提供的 Velvet 页面，用原来的 Artist / Album / Track 搜索和播放列表，选择本地 Cambridge Audio EXN100 作为输出。**不需要 StreamMagic 整理曲库，不需要 AirPlay，不需要 USB，不复制音乐文件。**
 
-> 版本：0.1.13，测试版。已完成模拟父服务器 / 模拟 DLNA 设备离线测试。**尚未在真实 Windows + Tailscale + EXN100 上验收**。首次播放需要做实体设备测试。
+> 版本：0.1.14，测试版。Edwyn 已确认 0.1.13 在真实 EXN100 播放 24/96 成功；切歌与锁屏恢复仍需继续验收。0.1.14 修复手机恢复时同一曲目状态未重新确认的问题，并改善设备扫描缓存及诊断日志。
+
+**升级：** 关闭你家旧 Bridge 窗口，解压新包到新目录，复制旧目录的 config.json 到新目录，再运行 start_bridge.bat。父母家服务器不需重启。手机关闭旧标签页后重新打开 Bridge 地址，确保加载新版脚本。手机锁屏无需持续联网；Windows Bridge 在线即可继续播放，手机回来后重新读取状态，不重新投放。若仍提示 Failed to cast，请提供日志里 Cast starting/finished/failed 和 rejected 附近几行；不要贴含 token 的媒体地址。
 
 2026-11-15 验收包：先阅读 **实机验收清单.md**。当前 main f247682 可先测试普通双声道 FLAC；它尚不支持 compat=off，需要服务器下混的音源会被 Bridge 拒绝。无需为了首次验收替换或重启主服务器。独立审核与新测试记录见 REVIEW_2026-11-15.md。
 

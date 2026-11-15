@@ -203,6 +203,8 @@ class ServerFixture(unittest.TestCase):
         Parent.seen_headers.clear()
         with self.core.lock:
             self.core.grants.clear()
+            self.core.device_seen.clear()
+            self.core.devices = {self.UDN: self.renderer}
             self.core.last_track.clear()
             self.core.cast_results.clear()
             self.core.generations.clear()
@@ -553,6 +555,31 @@ class ServerFixture(unittest.TestCase):
         status, _, data = self.request('/api/zones')
         self.assertEqual(status, 200, data)
         self.assertEqual(json.loads(data)['network']['devices'][0]['udn'], 'uuid:EXN100-test')
+
+    def scan_found(self, found, now):
+        with patch.object(bridge.socket, 'socket'), patch.object(self.core, 'describe', return_value=found), \
+                patch.object(bridge, 'SSDP_WINDOW', 0), patch.object(bridge.time, 'monotonic', return_value=now):
+            return self.core.discover(force=True)
+
+    def test_partial_ssdp_scan_does_not_lose_exn100_or_break_next_cast(self):
+        other = bridge.Renderer('uuid:tv', 'TV', '127.0.0.2', 'http://127.0.0.2/control')
+        self.core.device_seen[self.UDN] = 100
+        devices = self.scan_found({other.udn: other}, 110)
+        self.assertIn(self.renderer, devices)
+        self.assertIn(other, devices)
+        self.cast_ok()  # the endpoint is still usable without another discovery
+
+    def test_missing_ssdp_device_expires_after_grace(self):
+        self.core.device_seen[self.UDN] = 100
+        self.assertIn(self.renderer, self.scan_found({}, 110))
+        self.assertNotIn(self.renderer, self.scan_found({}, 100 + bridge.DEVICE_CACHE_TTL))
+
+    def test_ssdp_reply_updates_endpoint_and_refreshes_grace(self):
+        refreshed = bridge.Renderer(self.UDN, self.renderer.name, '127.0.0.2', 'http://127.0.0.2/new')
+        self.core.device_seen[self.UDN] = 100
+        self.assertIn(refreshed, self.scan_found({self.UDN: refreshed}, 200))
+        self.assertIn(refreshed, self.scan_found({}, 300))
+        self.assertEqual(self.core.devices[self.UDN].control_url, refreshed.control_url)
 
     def test_rebinding_host_rejected(self):
         status, _, _ = self.request('/api/zones', headers={'X-API-Key': CREDENTIAL,

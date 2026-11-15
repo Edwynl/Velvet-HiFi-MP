@@ -250,7 +250,8 @@
     if (queue[index].placeholder) await loadEntry(queue[index]);
     // The user acted while the track's details loaded: their action stands.
     if (state.currentTrack !== before.current || state.zoneEpoch !== before.epoch
-        || state.castSeq !== before.castSeq || state.castPending || (attach && userTookOver)) return false;
+        || state.castSeq !== before.castSeq || state.castPending || state.castControlPending
+        || (attach && userTookOver)) return false;
     if (attach) {
       state.outputMode = 'cast';
       state.castDevice = { udn: session.udn, name: session.name, type: 'cast', id: session.udn };
@@ -325,6 +326,7 @@
   let seenSkips = '';
   let resyncing = false; // the last post was refused (409): no second immediate retry
   let busy = false;
+  let resumePending = false;
 
   function reportSkips(session) {
     const signature = JSON.stringify(session.skipped || []);
@@ -360,6 +362,16 @@
         return;
       }
       if (ours && ours.revision !== null && session.revision < ours.revision) return; // an older answer
+      // A suspended page can retain the same track/revision but lose its
+      // polling and confirmed playback state. Reattach from the bridge on
+      // return even if the queue did not change; never issue another cast.
+      if (resumePending) {
+        const local = currentQueue();
+        if (!await adopt(session, reconcile(ours, local, session))) return;
+        resumePending = false;
+        released = false;
+        agree(udn, session);
+      }
       const current = state.currentTrack ? state.currentTrack.id : null;
       if (released) {
         // Playing again (Play on the renderer, or another device's cast): follow it afresh.
@@ -423,9 +435,19 @@
   }
 
   setInterval(sync, SYNC_MS);
+  function currentQueue() {
+    return state.currentTrack ? queueFor(state.currentTrack.id) : null;
+  }
+  function resume() {
+    if (document.visibilityState !== 'visible') return;
+    resumePending = true;
+    return sync();
+  }
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') sync();
+    return resume();
   });
+  window.addEventListener('pageshow', resume);
+  window.addEventListener('online', resume);
   // A reloaded page reattaches as soon as Velvet has started up.
   window.addEventListener('load', () => setTimeout(sync, 300));
   window.__velvetBridgeQueueSync = { sync, queueFor, adopt, reconcile };
