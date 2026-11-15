@@ -28,6 +28,7 @@ AUDIO = b'fLaC' + bytes(range(256)) * 32
 CREDENTIAL = 'credential-for-testing'
 COOKIE = 'velvet_admin_session=test-cookie'
 COVER = bytes.fromhex('ffd8ffe0') + b'cover'
+DOWNMIX = b'RIFF-stereo-downmix'
 
 
 class Parent:
@@ -35,6 +36,10 @@ class Parent:
     passwordless = False
     seen_headers = []
     track_headers = {}  # what the parent last received for /api/tracks/5
+    # Track 5 as a file a browser cannot decode (say, a 5.1 FLAC): main answers
+    # with a stereo WAV downmix unless asked for compat=off.
+    multichannel = False
+    knows_compat_off = True  # False: a parent from before that parameter
 
 
 class ParentHandler(BaseHTTPRequestHandler):
@@ -80,6 +85,15 @@ class ParentHandler(BaseHTTPRequestHandler):
                 return
             assert 'dsp=' not in self.path and 'upsample=none' in self.path
             Parent.seen_headers.append(dict(self.headers))
+            if Parent.multichannel and not (Parent.knows_compat_off and 'compat=off' in self.path):
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/wav')
+                self.send_header('X-Output-Mode', 'CompatibilityTranscode')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                if self.command != 'HEAD':
+                    self.wfile.write(DOWNMIX)
+                return
             data = AUDIO
             status = 200
             range_value = self.headers.get('Range')
@@ -566,6 +580,34 @@ class ServerFixture(unittest.TestCase):
         self.assertEqual(status, 200)
         sent = {k.lower(): v for k, v in Parent.seen_headers[-1].items()}
         self.assertEqual(sent.get('getcontentfeatures.dlna.org'), '1')
+
+    def parent_with_multichannel_track(self, knows_compat_off):
+        for name, value in (('multichannel', True), ('knows_compat_off', knows_compat_off)):
+            self.addCleanup(setattr, Parent, name, getattr(Parent, name))
+            setattr(Parent, name, value)
+
+    def test_multichannel_file_relayed_as_the_original(self):
+        self.parent_with_multichannel_track(knows_compat_off=True)
+        _, grant = self.cast_ok()
+        path = f'/media/{grant.token}/{grant.track_id}.{grant.extension}'
+        status, hdr, data = self.request(path, role='media')
+        self.assertEqual((status, data, hdr['Content-Type']), (200, AUDIO, 'audio/flac'))
+        status, hdr, data = self.request(path, role='media', method='HEAD')
+        self.assertEqual((status, data, int(hdr['Content-Length'])), (200, b'', len(AUDIO)))
+        status, hdr, data = self.request(path, role='media', headers={'Range': 'bytes=4-7'})
+        self.assertEqual((status, data, hdr['Content-Range']), (206, AUDIO[4:8], f'bytes 4-7/{len(AUDIO)}'))
+
+    def test_downmix_from_a_parent_without_compat_off_is_refused(self):
+        # Announced to the renderer as the source format, so never passed on.
+        self.parent_with_multichannel_track(knows_compat_off=False)
+        _, grant = self.cast_ok()
+        path = f'/media/{grant.token}/{grant.track_id}.{grant.extension}'
+        for method in ('GET', 'HEAD'):
+            status, hdr, data = self.request(path, role='media', method=method)
+            self.assertEqual(status, 502, method)
+            self.assertNotIn(DOWNMIX, data)
+            self.assertNotIn('X-Output-Mode', hdr)
+            self.assertNotEqual(hdr.get('Content-Type'), 'audio/wav')
 
     def test_unparseable_range_served_whole(self):
         _, grant = self.cast_ok()

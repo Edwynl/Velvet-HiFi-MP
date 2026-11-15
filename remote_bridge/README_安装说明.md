@@ -2,7 +2,9 @@
 
 **用途：** 父母家的 Velvet 是唯一音乐服务器、唯一搜索索引和唯一 FLAC 文件所在地。你家 Windows 只运行这个轻量 Bridge；iPhone 打开 Bridge 提供的 Velvet 页面，用原来的 Artist / Album / Track 搜索和播放列表，选择本地 Cambridge Audio EXN100 作为输出。**不需要 StreamMagic 整理曲库，不需要 AirPlay，不需要 USB，不复制音乐文件。**
 
-> 版本：0.1.12，测试版。已完成模拟父服务器 / 模拟 DLNA 设备离线测试。**尚未在真实 Windows + Tailscale + EXN100 上验收**。首次播放需要做实体设备测试。
+> 版本：0.1.13，测试版。已完成模拟父服务器 / 模拟 DLNA 设备离线测试。**尚未在真实 Windows + Tailscale + EXN100 上验收**。首次播放需要做实体设备测试。
+
+2026-11-15 验收包：先阅读 **实机验收清单.md**。当前 main f247682 可先测试普通双声道 FLAC；它尚不支持 compat=off，需要服务器下混的音源会被 Bridge 拒绝。无需为了首次验收替换或重启主服务器。独立审核与新测试记录见 REVIEW_2026-11-15.md。
 
 ## 网络拓扑
 
@@ -18,7 +20,7 @@
 
 ## 一、安装准备
 
-1. **父母家 Windows：** Velvet 已正常运行，曲库可通过 Tailscale 访问。记下父母家 Windows 的 Tailscale IP（例如 `100.101.102.103`），一般 Velvet 端口为 `8765`。必须先在父母家 Velvet 主机上设置好密码：main 版 Velvet 把投放（Cast）当作管理员操作，第一次选 EXN100 播放时会要求输入管理员密码。
+1. **父母家 Windows：** Velvet 已正常运行，曲库可通过 Tailscale 访问。记下父母家 Windows 的 Tailscale IP（例如 `100.101.102.103`），一般 Velvet 端口为 `8765`。必须先在父母家 Velvet 主机上设置好密码：main 版 Velvet 把投放（Cast）当作管理员操作，第一次选 EXN100 播放时会要求输入管理员密码。父母家的 Velvet 需要支持 `compat=off`：缺少这个参数的版本（2026-11-04 起的浏览器下混版本）会把多声道 FLAC、E-AC3 这类文件转成立体声 WAV，Bridge 不会转发，这些曲目在 EXN100 上无法播放，Bridge 日志会提示更新 Velvet。
 2. **你家 Windows：** 安装并登录 [Tailscale](https://tailscale.com/download)，加入与父母家相同的 tailnet。安装 **Python 3.10 或更新版本**（[python.org](https://www.python.org/downloads/windows/)；安装时勾选 *Add python.exe to PATH*）。无其他 Python 包依赖。
 3. **EXN100：** 通过 Wi-Fi 或 Ethernet 接入你家网络，且与 Windows 的局域网网卡可互访（避免访客隔离或不同 VLAN）。Windows 防火墙允许 Python 在 **Private/专用网络** 通信。不要在路由器上做公网端口映射。
 

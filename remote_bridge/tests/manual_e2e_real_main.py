@@ -2,9 +2,12 @@
 
 Not run by unittest discovery. From the repository root:
     venv\\Scripts\\python.exe -I remote_bridge/tests/manual_e2e_real_main.py <repo root> <venv python>
-Needs ffmpeg (FFMPEG env var or PATH); uses a temporary library and port 18765.
+Needs ffmpeg (FFMPEG env var or PATH); uses temporary library/security and a random loopback port.
+E2E_SERVER_ROOT selects a separate server checkout (read only).
+E2E_CHANNELS=6 tests a multichannel source: still the original for the renderer, a downmix for the phone.
+E2E_EXPECT_REFUSAL=1 expects an old parent's compatibility transcode to be rejected.
 """
-import hashlib, http.client, ipaddress, json, os, re, subprocess, sys, tempfile, threading, time
+import hashlib, http.client, ipaddress, json, os, re, secrets, socket, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, quote
@@ -12,18 +15,26 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 WT = Path(sys.argv[1])
+SERVER_ROOT = Path(os.environ.get('E2E_SERVER_ROOT', str(WT)))
 sys.path.insert(0, str(WT / 'remote_bridge'))
 import bridge  # noqa
 
 PY = sys.argv[2]
 FFMPEG = os.environ.get('FFMPEG', 'ffmpeg')
-PORT = 18765
+CHANNELS = os.environ.get('E2E_CHANNELS', '2')
+EXPECT_REFUSAL = os.environ.get('E2E_EXPECT_REFUSAL') == '1'
+# An isolated server only: never reserve a fixed production port.
+with socket.socket() as probe:
+    probe.bind(('127.0.0.1', 0))
+    PORT = probe.getsockname()[1]
+if PORT in (8765, 8766):
+    raise SystemExit('Refusing a production port')
 tmp = Path(tempfile.mkdtemp(prefix='velvet-e2e-'))
 music = tmp / 'music' / '徐佳莹' / 'E2E Album'
 music.mkdir(parents=True)
 flac = music / '01 测试曲.flac'
 subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=997:sample_rate=96000:duration=20',
-                '-c:a', 'flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24',
+                '-ac', CHANNELS, '-c:a', 'flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24',
                 '-metadata', 'artist=徐佳莹', '-metadata', 'album=E2E Album', '-metadata', 'title=测试曲',
                 '-metadata', 'track=1', str(flac)], check=True)
 SRC = flac.read_bytes()
@@ -33,8 +44,19 @@ print('source', len(SRC), 'bytes')
 env = {**os.environ, 'VELVET_DATA_DIR': str(tmp / 'data'), 'VELVET_MUSIC_DIR': str(tmp / 'music'),
        'VELVET_PORT': str(PORT), 'PYTHONIOENCODING': 'utf-8'}
 log = open(tmp / 'server.log', 'wb')
-srv = subprocess.Popen([PY, '-m', 'uvicorn', 'server:app', '--host', '127.0.0.1', '--port', str(PORT),
-                        '--no-proxy-headers'], cwd=WT, env=env, stdout=log, stderr=subprocess.STDOUT)
+security_dir = tmp / 'security'
+security_dir.mkdir()
+password = secrets.token_urlsafe(24)
+salt = secrets.token_bytes(32)
+(security_dir / 'admin-security.json').write_text(json.dumps({
+    'version': 1, 'iterations': 600000, 'salt': salt.hex(),
+    'digest': hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600000).hex(),
+}), encoding='utf-8')
+launch = ('import pathlib, sys, security; security.CONFIG_DIR = pathlib.Path(sys.argv[1]); '
+          "security.CONFIG_FILE = security.CONFIG_DIR / 'security.json'; import uvicorn; "
+          "uvicorn.run('server:app', host='127.0.0.1', port=int(sys.argv[2]), proxy_headers=False)")
+srv = subprocess.Popen([PY, '-c', launch, str(security_dir), str(PORT)],
+                       cwd=SERVER_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
 results = []
 def check(name, cond, detail=''):
     results.append((name, bool(cond)))
@@ -49,7 +71,12 @@ try:
             time.sleep(0.5)
     else:
         raise SystemExit('server did not start; see ' + str(tmp / 'server.log'))
-    urlopen(Request(up + '/api/scan', data=b'{}', method='POST', headers={'Content-Type': 'application/json'})).read()
+    with urlopen(Request(up + '/api/security/admin-login', method='POST',
+                         headers={'Content-Type': 'application/json'},
+                         data=json.dumps({'password': password}).encode())) as login:
+        admin_cookie = login.headers['Set-Cookie'].split(';', 1)[0]
+    urlopen(Request(up + '/api/scan', data=b'{}', method='POST',
+                    headers={'Content-Type': 'application/json', 'Cookie': admin_cookie})).read()
     for _ in range(120):
         st = json.loads(urlopen(up + '/api/scan/status').read())
         if not st.get('running') and st.get('state', st).get('status', '') != 'running':
@@ -128,7 +155,9 @@ try:
     base = f'http://127.0.0.1:{control.server_port}'
 
     def phone(path, method='GET', body=None, headers=None):
-        h = {'Origin': base} if method != 'GET' else {}
+        h = {'Cookie': admin_cookie}
+        if method != 'GET':
+            h['Origin'] = base
         h.update(headers or {})
         data = json.dumps(body).encode() if body is not None else None
         if data: h['Content-Type'] = 'application/json'
@@ -154,19 +183,26 @@ try:
         if state['transport'] == 'PLAYING': break
         time.sleep(0.1)
     f = state['fetch']
-    hs, hh, hb = f['head']
-    check('HEAD 200, length, no body', hs == 200 and int(hh['content-length']) == len(SRC) and hb == b'', (hs, hh))
-    check('HEAD DLNA headers', hh.get('contentfeatures.dlna.org', '').startswith('DLNA.ORG_PN=FLAC') and
-          hh.get('transfermode.dlna.org') == 'Streaming', hh)
-    gs, gh, gb = f['full']
-    check('GET full bytes identical (sha256)', gs == 200 and hashlib.sha256(gb).hexdigest() == SHA, (gs, len(gb)))
-    check('Content-Type audio/flac', gh.get('content-type') == 'audio/flac', gh.get('content-type'))
-    rs, rh, rb = f['range']
-    check('Range bytes=1000- 206', rs == 206 and rb == SRC[1000:] and rh['content-range'] == f'bytes 1000-{len(SRC)-1}/{len(SRC)}', (rs, rh.get('content-range')))
-    ss, sh, sb = f['suffix']
-    check('suffix Range bytes=-500', ss == 206 and sb == SRC[-500:], (ss, len(sb)))
-    ps, ph, pb = f['past']
-    check('unsatisfiable Range -> 416 + Content-Range', ps == 416 and ph.get('content-range') == f'bytes */{len(SRC)}', (ps, ph))
+    if EXPECT_REFUSAL:
+        for name in ('head', 'full', 'range', 'suffix', 'past'):
+            status, headers, body = f[name]
+            check(f'{name}: compatibility transcode refused', status == 502 and
+                  headers.get('content-type', '').startswith('application/json') and
+                  (not body if name == 'head' else b'Parent Velvet must be updated' in body), status)
+    else:
+        hs, hh, hb = f['head']
+        check('HEAD 200, length, no body', hs == 200 and int(hh.get('content-length', -1)) == len(SRC) and hb == b'', (hs, hh))
+        check('HEAD DLNA headers', hh.get('contentfeatures.dlna.org', '').startswith('DLNA.ORG_PN=FLAC') and
+              hh.get('transfermode.dlna.org') == 'Streaming', hh)
+        gs, gh, gb = f['full']
+        check('GET full bytes identical (sha256)', gs == 200 and hashlib.sha256(gb).hexdigest() == SHA, (gs, len(gb)))
+        check('Content-Type audio/flac', gh.get('content-type') == 'audio/flac', gh.get('content-type'))
+        rs, rh, rb = f['range']
+        check('Range bytes=1000- 206', rs == 206 and rb == SRC[1000:] and rh['content-range'] == f'bytes 1000-{len(SRC)-1}/{len(SRC)}', (rs, rh.get('content-range')))
+        ss, sh, sb = f['suffix']
+        check('suffix Range bytes=-500', ss == 206 and sb == SRC[-500:], (ss, len(sb)))
+        ps, ph, pb = f['past']
+        check('unsatisfiable Range -> 416 + Content-Range', ps == 416 and ph.get('content-range') == f'bytes */{len(SRC)}', (ps, ph))
     meta = state['meta']
     check('DIDL OP=01 + 96k/24bit', 'DLNA.ORG_OP=01' in meta and 'sampleFrequency="96000"' in meta and 'bitsPerSample="24"' in meta, meta[:400])
     if 'art' in f:
@@ -185,7 +221,10 @@ try:
     s, _, b = phone('/api/stream-ticket', 'POST')
     tk = json.loads(b).get('ticket')
     s, _, b = phone(f'/api/stream/{TID}?ticket={quote(tk)}') if tk else (0, 0, b'')
-    check('phone browser stream via bridge identical', s == 200 and hashlib.sha256(b).hexdigest() == SHA, s)
+    if int(CHANNELS) > 2:
+        check('phone browser stream via bridge is a downmix', s == 200 and b[:4] == b'RIFF', s)
+    else:
+        check('phone browser stream via bridge identical', s == 200 and hashlib.sha256(b).hexdigest() == SHA, s)
     s, _, b = phone(f'/api/cast/control/{udn}/Stop', 'POST')
     check('Stop success', json.loads(b).get('success') is True, b)
     c = http.client.HTTPConnection(p.hostname, p.port, timeout=10, source_address=('127.0.0.2', 0))

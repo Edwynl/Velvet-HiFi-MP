@@ -1,5 +1,32 @@
 # Velvet Remote Bridge — Validation
 
+## Codex acceptance delivery — 2026-11-15
+
+Independent scoped review and fresh results: see REVIEW_2026-11-15.md.
+111 Python tests and 33 Node tests passed. Authenticated isolated current-main
+stereo E2E: 20/20; current-main multichannel refusal: 18/18; existing experimental
+compat=off server worktree multichannel original-byte E2E: 20/20. Main PWA suite passed.
+No production service was modified or restarted. This is a physical-acceptance beta;
+see 实机验收清单.md. Historical results below are retained as prior author records.
+
+## 0.1.13 (original file for sources a browser cannot decode) — 2026-11-06
+
+- **Problem.** Main's `77eefcb` (2026-11-04) answers `/api/stream` with a stereo WAV downmix for
+  files a browser cannot decode. The bridge uses that route and announces the source format to
+  the renderer, so a 6-channel FLAC reached it as WAV: not byte-identical, no Range, `Content-Length: 0` on
+  HEAD. `tests/manual_e2e_real_main.py` with a 6-channel source on that main: **12/20**.
+- **Fix.** The bridge asks for `compat=off` (main branch `fix/stream-compat-off`). A parent that
+  still answers `X-Output-Mode: CompatibilityTranscode` gets a `502` to the renderer and a log line asking to update it; the
+  downmix is not relayed. Refused only at the renderer's fetch, not when casting.
+- `python -m unittest discover -s tests`: **111 Python**; `node tests/queue_sync.test.mjs`: **33 Node**. Both new
+  Python tests were seen failing first.
+- Real main + bridge + fake renderer (`E2E_CHANNELS` selects the source): main with `compat=off`,
+  mono **20/20**, 6-channel **20/20** (renderer original, phone browser downmix); main without it,
+  6-channel **13/20**, the 7 failures being the intended 502 on the renderer's requests.
+- Repository suite on `fix/stream-compat-off`: pytest `tests/` 572 passed.
+- Not rerun: `run_tests.bat`, two-device admin browser run (no page code changed). Not covered:
+  physical EXN100, including whether it plays multichannel FLAC at all.
+
 ## 0.1.12 (per-peer connection cap, optional item from the tenth review) — 2026-10-27
 
 - `run_tests.bat --no-pause`: **109 Python + 33 Node, ALL TESTS PASSED, exit 0**; Python suite 10 consecutive full runs clean; `tests/manual_e2e_real_main.py`:

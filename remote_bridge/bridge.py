@@ -1665,8 +1665,14 @@ class BridgeHandler(BaseHTTPRequestHandler):
             keep_awake(True)
             try:
                 # Relay original FLAC bytes, with Range/HEAD support and NO transcoding.
-                with bridge.open_media(f'/api/stream/{grant.track_id}?upsample=none&replaygain=off',
+                # compat=off: main's default turns files a browser cannot decode
+                # (multichannel FLAC, E-AC3) into a stereo WAV.
+                with bridge.open_media(f'/api/stream/{grant.track_id}?upsample=none&replaygain=off&compat=off',
                                        self.command, headers, stream) as upstream:
+                    # A parent without compat=off ignores it and sends that WAV.
+                    if upstream.headers.get('X-Output-Mode') == 'CompatibilityTranscode':
+                        LOG.warning('Parent Velvet only offers a downmix of track %s; update it', grant.track_id)
+                        raise HTTPFailure(502, 'Parent Velvet must be updated to relay the original file')
                     self.relay(upstream, stream_timeout=MEDIA_STALL_TIMEOUT, cancelled=stream.cancelled)
             finally:
                 keep_awake(False)
