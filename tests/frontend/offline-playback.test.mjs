@@ -442,6 +442,32 @@ for (const reachable of [true, false]) {
   dom.window.close();
 }
 
+// An offline collection plays and advances locally even with EQ enabled.
+// If an entry loses its local audio, it never falls through to a server URL.
+{
+  const offline = fakeOffline({ stored: [7, 8, 9], warm: { 7: 'blob:local/7', 8: 'blob:local/8' } });
+  offline.loadResult = '';
+  offline.load = async () => '';
+  const { dom, seen } = await boot({ offline });
+  const window = dom.window;
+  try {
+    window.eval("state.dspProfile = '3'; authState.apiKey = 'saved-key'");
+    const tracks = [offlineTrack, { ...offlineTrack, id: 8 }, { ...offlineTrack, id: 9 }];
+    await window.playTrack(tracks[0], tracks, 0, { localOnly: true });
+    assert.equal(src(dom), 'blob:local/7');
+    window.playNext();
+    await waitFor(() => src(dom) === 'blob:local/8');
+    window.playNext();
+    await waitFor(() => !src(dom));
+    assert.equal(seen.streamTicket, 0);
+    assert.equal(seen.play, 2);
+    assert.equal(window.eval('state.playing'), false);
+    assert.equal(window.eval('state.dspProfile'), '3');
+  } finally {
+    dom.window.close();
+  }
+}
+
 // Without the offline module (unsupported browser) nothing changes.
 {
   const { dom } = await boot({ offline: undefined });

@@ -580,6 +580,50 @@ const DEFAULT_ALBUM_DECADE = '2020s';
 const offeredAlbumFilter = (values, wanted) =>
   (Array.isArray(values) && values.includes(wanted)) ? wanted : '';
 
+function playOfflineCollection(tracks, selectedIndex = null) {
+  if (!isBrowserZone()) {
+    showToast('Select this device to play offline audio');
+    return;
+  }
+  const offline = window.VelvetOffline;
+  const queue = [];
+  let start = selectedIndex === null ? 0 : -1;
+  tracks.forEach((track, index) => {
+    if (!offline.has(track.id)) return;
+    if (index === selectedIndex) start = queue.length;
+    queue.push(track);
+  });
+  if (!queue[start]) {
+    showToast('This audio is not available offline');
+    return;
+  }
+  playTrack(queue[start], queue, start, { localOnly: true });
+}
+
+function renderSavedAlbums(vc, saved) {
+  vc.innerHTML = `
+    <div class="topbar">${getTopNavHtml('albums')}</div>
+    <div class="section-header">
+      <div class="section-title">Albums</div>
+      <div class="section-sub">${saved.length} album${saved.length === 1 ? '' : 's'} saved on this device</div>
+    </div>
+    <div class="grid" id="albums-grid"></div>
+  `;
+  const grid = vc.querySelector('#albums-grid');
+  saved.forEach(copy => {
+    const available = copy.tracks.filter(track => window.VelvetOffline.has(track.id)).length;
+    const card = makeAlbumCard({ ...copy.info, title: copy.info?.title || copy.name }, {
+      playable: available > 0,
+      play: () => playOfflineCollection(copy.tracks),
+    });
+    const count = document.createElement('div');
+    count.className = 'card-sub';
+    count.textContent = `${available}/${copy.tracks.length} tracks available offline`;
+    card.appendChild(count);
+    grid.appendChild(card);
+  });
+}
+
 async function renderAlbums(vc) {
   const isMobile = isCompactLayout();
   // Server filters and returns only one page; the device never receives 15k albums.
@@ -590,6 +634,11 @@ async function renderAlbums(vc) {
     + '&sort=' + DEFAULT_ALBUM_SORT
     + '&genre=' + encodeURIComponent(DEFAULT_ALBUM_GENRE)
     + '&decade=' + encodeURIComponent(DEFAULT_ALBUM_DECADE));
+  if (!firstPage && window.VelvetOffline?.listAlbums) {
+    // Server unreachable: list the albums saved on this device instead.
+    const saved = await window.VelvetOffline.listAlbums().catch(() => []);
+    if (saved.length) { renderSavedAlbums(vc, saved); return; }
+  }
   let allAlbums = firstPage?.albums || [];
   let totalAlbums = Number(firstPage?.total || 0);
   const genres = firstPage?.genres || [];
@@ -2331,21 +2380,36 @@ function formatOfflineBytes(bytes) {
 
 function offlinePlaylistLabel(status, job) {
   if (job) return `${job.done}/${job.total}`;
+  if (status.saved && !status.synced) return 'Sync';
+  if (!status.saved && !status.missing && status.total) return 'Save';
+  if (status.saved && !status.missing) return 'Saved';
   if (!status.downloaded) return 'Download';
   // Short labels: the button is 76px so the iPhone toolbar stays on one row.
-  return status.missing ? `+${status.missing}` : 'Saved';
+  return `+${status.missing}`;
 }
 
-// Wires #offline-playlist-btn and the row markers; returns a re-sync function.
-function attachOfflinePlaylistControls(vc, playlist) {
+function offlineAlbumLabel(status, job) {
+  if (job) return `Downloading ${job.done}/${job.total}`;
+  if (status.saved && !status.synced) return 'Sync offline copy';
+  if (!status.missing) return status.saved ? 'Remove offline copy' : 'Save offline';
+  if (!status.downloaded) return 'Download offline';
+  return `Download ${status.missing} more`;
+}
+
+// Wires one download control and the row markers for a playlist or an album
+// (collection.id is the offline key: the playlist id, or "album:<id>").
+// `label` is the element whose text shows the state; `announce` adds toasts
+// for a control that sits in a menu that closes on tap. Returns a re-sync.
+function attachOfflineControls({ vc, button, label = button, collection, rowSelector, labelFor, announce = false }) {
   const offline = window.VelvetOffline;
-  const button = vc.querySelector('#offline-playlist-btn');
   if (!offline || !button) return () => {};
-  const playlistId = Number(playlist.id);
-  const ownJob = job => (job && Number(job.playlistId) === playlistId ? job : null);
+  const key = collection.id;
+  const ownJob = job => (job && job.playlistId === key ? job : null);
   const sync = (job = ownJob(offline.job())) => {
-    button.textContent = offlinePlaylistLabel(offline.status(playlist), job);
-    vc.querySelectorAll('#playlist-tracks-list .track-item').forEach(row => {
+    const status = offline.status(collection);
+    label.textContent = labelFor(status, job);
+    button.disabled = !status.total && !status.saved;
+    vc.querySelectorAll(rowSelector).forEach(row => {
       row.classList.toggle('is-offline', offline.has(row.dataset.trackId));
     });
   };
@@ -2353,37 +2417,75 @@ function attachOfflinePlaylistControls(vc, playlist) {
     if (!button.isConnected) { unsubscribe(); return; }
     sync(ownJob(job));
   });
-  button.addEventListener('click', async () => {
-    if (ownJob(offline.job())) { offline.pause(); return; }
-    const status = offline.status(playlist);
-    if (status.total && !status.missing) {
-      showConfirm({
-        title: 'Remove offline copy?',
-        body: `Remove the downloaded audio of “${escHtml(playlist.name)}” from this device?`,
-        confirmText: 'Remove',
-        onConfirm: async () => {
-          await offline.remove(playlistId);
-          if (button.isConnected) sync();
-        },
-      });
-      return;
+  const removeCopy = async () => {
+    try {
+      await offline.remove(key);
+    } catch (error) {
+      console.warn('[VELVET] Offline copy could not be removed:', error);
+      showToast('Offline copy could not be removed');
     }
+    if (button.isConnected) sync();
+  };
+  const startDownload = async () => {
+    if (announce) showToast('Downloading for offline…');
     let result;
     try {
-      result = await offline.download(playlist);
+      result = await offline.download(collection);
     } catch (error) {
       console.warn('[VELVET] Offline download could not start:', error);
       showToast('Download could not start');
       if (button.isConnected) sync();
       return;
     }
-    if (result.stopped === 'busy') showToast('Another playlist is downloading');
+    if (result.stopped === 'busy') showToast('Another download is in progress');
     else if (result.stopped === 'quota') showToast('Not enough storage on this device');
     else if (result.failed) showToast(`${result.failed} track${result.failed === 1 ? '' : 's'} could not be downloaded`);
+    else if (announce && result.stopped === 'paused') showToast('Download paused');
+    else if (announce && !result.stopped) showToast('Saved for offline');
     if (button.isConnected) sync();
+  };
+  button.addEventListener('click', () => {
+    if (ownJob(offline.job())) { offline.pause(); return; }
+    const status = offline.status(collection);
+    if (status.synced && !status.missing) {
+      showConfirm({
+        title: 'Remove offline copy?',
+        body: `Remove the downloaded audio of “${escHtml(collection.name)}” from this device?`,
+        confirmText: 'Remove',
+        onConfirm: removeCopy,
+      });
+      return;
+    }
+    if (status.saved) {
+      // Partly saved: finish it, or free what is already on the device.
+      const close = showConfirm({
+        title: 'Offline copy',
+        body: `${status.downloaded} of ${status.total} tracks are saved on this device.`,
+        extra: '<button type="button" class="btn btn-ghost" id="offline-delete-partial" style="width:100%;justify-content:center;margin-top:14px;color:#ff6b6b">Delete downloaded</button>',
+        confirmText: status.synced ? 'Continue download' : 'Sync offline copy',
+        confirmTone: 'gold',
+        onConfirm: () => { startDownload(); }, // The dialog closes now; progress shows on the control.
+      });
+      document.getElementById('offline-delete-partial')?.addEventListener('click', () => {
+        close?.();
+        removeCopy();
+      });
+      return;
+    }
+    startDownload();
   });
   sync();
   return sync;
+}
+
+function attachOfflinePlaylistControls(vc, playlist) {
+  return attachOfflineControls({
+    vc,
+    button: vc.querySelector('#offline-playlist-btn'),
+    collection: { ...playlist, id: Number(playlist.id) },
+    rowSelector: '#playlist-tracks-list .track-item',
+    labelFor: offlinePlaylistLabel,
+  });
 }
 
 async function renderPlaylists(vc) {
@@ -2447,7 +2549,8 @@ async function renderPlaylists(vc) {
 async function renderPlaylist(vc, { id }) {
   const offline = window.VelvetOffline;
   // Server unreachable: open the copy saved on this device, if any.
-  const playlist = await api(`/playlists/${id}`) || await offline?.getPlaylist(id).catch(() => null);
+  const live = await api(`/playlists/${id}`);
+  const playlist = live || await offline?.getPlaylist(id).catch(() => null);
   if (!playlist) {
     vc.innerHTML = `<div class="empty-state"><div class="empty-state-title">Playlist not found</div></div>`;
     return;
@@ -2510,7 +2613,10 @@ async function renderPlaylist(vc, { id }) {
   playlist.tracks.forEach((track, index) => {
     const row = makeTrackRow(track, index + 1, true);
     row.querySelector('.track-add-btn')?.remove();
-    const swipe = makeTrackSwipeRow(row, () => playTrack(track, playlist.tracks, index), () => {
+    const swipe = makeTrackSwipeRow(row, () => {
+      if (live) playTrack(track, playlist.tracks, index);
+      else playOfflineCollection(playlist.tracks, index);
+    }, () => {
       showConfirm({
         title: 'Remove from playlist?',
         body: `Remove “${escHtml(track.title)}” from “${escHtml(playlist.name)}”?`,
@@ -2535,6 +2641,7 @@ async function renderPlaylist(vc, { id }) {
   });
   list.appendChild(fragment);
   syncOffline();
+  if (!live) offline.warm?.(playlist.tracks.filter(track => offline.has(track.id)).slice(0, 2).map(track => track.id)).catch(() => {});
 }
 
 function makeTrackSwipeRow(row, play, action, { add = false } = {}) {
@@ -2901,7 +3008,20 @@ async function renderAlbum(vc, { id }) {
       api(`/albums/${id}`),
       api(`/albums/${id}/credits`)
     ]);
-    _cacheData(cacheKey, { album, credits });
+    if (album) _cacheData(cacheKey, { album, credits });
+  }
+  const offline = window.VelvetOffline;
+  let offlineView = false;
+  if (!album || navigator.onLine === false) {
+    // Server unreachable: open the copy saved on this device, if any.
+    const saved = await offline?.getPlaylist(`album:${id}`).catch(() => null);
+    if (saved) {
+      offlineView = true;
+      album = { ...saved.info, tracks: saved.tracks };
+    } else if (!album) {
+      vc.innerHTML = `<div class="empty-state"><div class="empty-state-title">Album not found</div></div>`;
+      return;
+    }
   }
   recordHomeVisit('album', album);
   const tracks = album.tracks || [];
@@ -2956,6 +3076,10 @@ async function renderAlbum(vc, { id }) {
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:15px;height:15px;flex-shrink:0"><path d="M22 17H2a3 3 0 0 0 0 6h20v-6zM2 5h20M6 5V3M18 5V3M16 17v-5a4 4 0 0 0-8 0v5"/></svg>
                 Album Radio
               </button>
+              ${offline ? `<button class="album-more-item" id="offline-album-btn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:15px;height:15px;flex-shrink:0"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+                <span id="offline-album-label">Download offline</span>
+              </button>` : ''}
               <button class="album-more-item" id="search-itunes-btn">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" style="width:15px;height:15px;flex-shrink:0"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                 Search Covers
@@ -3140,17 +3264,38 @@ async function renderAlbum(vc, { id }) {
     const trackWithInfo = { ...t, artist_name: t.artist_name || album.artist_name, album_title: album.title };
     const swipe = makeTrackSwipeRow(row, () => {
       state.prevAlbumQueue = tracks;
-      playTrack(trackWithInfo, tracks, i);
+      if (offlineView) playOfflineCollection(tracks, i);
+      else playTrack(trackWithInfo, tracks, i);
     }, () => showPlaylistPicker(trackWithInfo), { add: true });
     swipe.querySelector('.album-track-add').setAttribute('aria-label', `Add ${t.title} to playlist`);
     fragment.appendChild(swipe);
   });
   container.appendChild(fragment);
 
+  attachOfflineControls({
+    vc,
+    button: vc.querySelector('#offline-album-btn'),
+    label: vc.querySelector('#offline-album-label'),
+    collection: {
+      id: `album:${album.id}`,
+      name: album.title || '',
+      info: {
+        id: album.id, title: album.title, artist_name: album.artist_name, artist_id: album.artist_id,
+        year: album.year, genre: album.genre, is_hires: album.is_hires, updated_at: album.updated_at,
+      },
+      tracks,
+    },
+    rowSelector: '#tracks-container .track-item',
+    labelFor: offlineAlbumLabel,
+    announce: true,
+  });
+
   // Play all
   UI['play-all-btn'].addEventListener('click', () => {
-    if (tracks.length) playTrack(tracks[0], tracks, 0);
+    if (offlineView) playOfflineCollection(tracks);
+    else if (tracks.length) playTrack(tracks[0], tracks, 0);
   });
+  if (offlineView) offline.warm?.(tracks.filter(track => offline.has(track.id)).slice(0, 2).map(track => track.id)).catch(() => {});
 
   // Genre badge opens the family shelf, pre-focused on this album's family.
   UI['album-genre-link']?.addEventListener('click', () => {
@@ -3176,7 +3321,10 @@ async function renderAlbum(vc, { id }) {
   // Shuffle all
   UI['shuffle-all-btn'].addEventListener('click', () => {
     const shuffled = shuffleArray(tracks);
-    if (shuffled.length) { state.shuffle = true; playTrack(shuffled[0], shuffled, 0); }
+    if (!shuffled.length) return;
+    state.shuffle = true;
+    if (offlineView) playOfflineCollection(shuffled);
+    else playTrack(shuffled[0], shuffled, 0);
   });
 
   // Enrich cover
@@ -3291,6 +3439,7 @@ async function renderAlbum(vc, { id }) {
           const res = await api(`/albums/${album.id}?delete_files=${delFiles}`, { method: 'DELETE' });
           // api() returns null after toasting a refusal (e.g. 409 with reason).
           if (res?.success) {
+            await offline?.remove(`album:${album.id}`).catch(() => {});
             showToast(res.message || 'Album removed');
             navigate('albums');
             loadStats(); // Update sidebar counts

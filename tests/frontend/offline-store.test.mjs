@@ -17,25 +17,37 @@ function memoryStore() {
   const quotaError = () => { const e = new Error('full'); e.name = 'QuotaExceededError'; return e; };
   const store = {
     tracks, chunks, playlists, failChunk: null, maxChunkBytes: 0,
-    async listTrackIds() { return [...tracks.keys()]; },
     async listTracks() { return [...tracks.values()]; },
-    async getTrack(id) { return tracks.get(id) || null; },
     async putTrack(rec) { tracks.set(rec.id, rec); },
     async putChunk(rec) {
       if (store.failChunk?.(rec)) throw quotaError();
       store.maxChunkBytes = Math.max(store.maxChunkBytes, rec.blob.size);
       chunks.set(`${rec.id}:${rec.index}`, rec.blob);
     },
-    async getChunks(id) {
-      return [...chunks.entries()].filter(([key]) => key.startsWith(`${id}:`))
-        .sort(([a], [b]) => Number(a.split(':')[1]) - Number(b.split(':')[1])).map(([, blob]) => blob);
+    async getTrackData(id) {
+      const records = [...chunks.entries()].filter(([key]) => key.startsWith(`${id}:`))
+        .map(([key, blob]) => ({ index: Number(key.split(':')[1]), blob }))
+        .sort((a, b) => a.index - b.index);
+      return [tracks.get(id) || null, records];
+    },
+    async markDamaged(record) {
+      if (tracks.get(record.id)?.savedAt === record.savedAt) tracks.set(record.id, { ...record, damaged: true });
     },
     async deleteChunks(id) { [...chunks.keys()].filter(key => key.startsWith(`${id}:`)).forEach(key => chunks.delete(key)); },
-    async deleteTracks(ids) { for (const id of ids) { tracks.delete(id); await store.deleteChunks(id); } },
     async listPlaylists() { return [...playlists.values()]; },
     async getPlaylist(id) { return playlists.get(id) || null; },
-    async putPlaylist(rec) { playlists.set(rec.id, rec); },
-    async deletePlaylist(id) { playlists.delete(id); },
+    async replaceManifest(id, replacement) {
+      const previous = playlists.get(id);
+      if (replacement) playlists.set(id, replacement);
+      else playlists.delete(id);
+      const referenced = new Set([...playlists.values()].flatMap(manifest => manifest.trackIds));
+      const removed = (previous?.trackIds || []).filter(trackId => !referenced.has(trackId));
+      for (const trackId of new Set(removed)) {
+        tracks.delete(trackId);
+        await store.deleteChunks(trackId);
+      }
+      return removed;
+    },
   };
   return store;
 }
@@ -73,11 +85,102 @@ const playlist = (id, ids) => ({ id, name: `P${id}`, tracks: ids.map(t => ({ id:
   assert.equal(result.downloaded, 2);
   assert.equal(result.failed, 0);
   assert.ok(manager.has(11) && manager.has(22));
-  assert.deepEqual({ ...manager.status(playlist(1, [11, 22])) }, { total: 2, downloaded: 2, missing: 0 });
+  assert.deepEqual({ ...manager.status(playlist(1, [11, 22])) },
+    { total: 2, downloaded: 2, missing: 0, saved: true, synced: true });
   // Resume: a second run fetches nothing already stored.
   await manager.download(playlist(1, [11, 22, 33]));
   assert.deepEqual([...calls], [11, 22, 33]);
   assert.equal((await manager.getPlaylist(1)).tracks.length, 3, 'Manifest keeps the latest track list');
+}
+
+// Shared files do not imply that a collection is independently saved.
+{
+  const { store, manager, calls } = setup();
+  await manager.download(playlist(1, [11, 22]));
+  const album = playlist('album:1', [22, 11, 22]);
+  assert.deepEqual({ ...manager.status(album) },
+    { total: 3, downloaded: 3, missing: 0, saved: false, synced: false });
+  const copy = await manager.download(album);
+  assert.equal(copy.downloaded, 0);
+  assert.deepEqual(calls, [11, 22]);
+  assert.deepEqual([...((await manager.getPlaylist(album.id)).trackIds)], [22, 11, 22]);
+  const reordered = playlist(album.id, [11, 22, 22]);
+  assert.equal(manager.status(reordered).synced, false, 'Track order is part of the offline copy');
+  await manager.download(reordered);
+  await manager.remove(1);
+  const reopened = sandbox.createOfflineManager({ store, fetchTrack: async () => { throw new Error('offline'); },
+    createObjectURL: () => 'blob:reopened', revokeObjectURL() {} });
+  assert.equal((await reopened.listPlaylists()).length, 0);
+  assert.equal((await reopened.listAlbums()).length, 1);
+  assert.equal(reopened.status(reordered).synced, true);
+  assert.equal(reopened.status(reordered).downloaded, 3);
+  assert.equal(await reopened.load(22), 'blob:reopened');
+}
+
+// Count all occurrences in progress while fetching a repeated track once.
+{
+  const { manager, calls } = setup();
+  const progress = [];
+  manager.onChange(job => { if (job) progress.push(job.done); });
+  await manager.download(playlist(1, [11, 22, 11]));
+  assert.deepEqual(calls, [11, 22]);
+  assert.equal(progress.at(-1), 3);
+}
+
+// Verify the chunk sequence and size. A damaged track leaves both its
+// referencing collections intact and is fetched again on the next download.
+for (const corruption of ['missing', 'misnumbered', 'short']) {
+  let calls = 0;
+  const { store, manager, urlBlobs } = setup({ fetchTrack: async () => {
+    calls++;
+    return { chunks: body(4 * 1024 * 1024, 15), contentLength: 4 * 1024 * 1024 + 15 };
+  } });
+  const album = playlist('album:1', [11]);
+  await manager.download(playlist(1, [11]));
+  await manager.download(album);
+  if (corruption === 'missing') store.chunks.delete('11:0');
+  if (corruption === 'misnumbered') {
+    store.chunks.set('11:2', store.chunks.get('11:1'));
+    store.chunks.delete('11:1');
+  }
+  if (corruption === 'short') store.chunks.set('11:1', new Blob([bytes(2)]));
+  assert.equal(await manager.load(11), '', corruption);
+  assert.equal(manager.status(album).missing, 1);
+  assert.equal(manager.status(album).saved, true);
+  assert.equal(store.tracks.get(11).damaged, true);
+  assert.equal(urlBlobs.size, 0);
+  const reopened = sandbox.createOfflineManager({ store, fetchTrack: async () => { throw new Error('offline'); },
+    createObjectURL: () => 'blob:reopened', revokeObjectURL() {} });
+  await reopened.init();
+  assert.equal(reopened.status(album).missing, 1, 'Damage stays visible after reopening');
+  await manager.download(album);
+  assert.equal(calls, 2);
+  assert.ok(await manager.load(11));
+  await manager.remove(album.id);
+  assert.equal(manager.has(11), true, 'Repair serves all saved collections');
+}
+
+// Removing an in-progress copy stops its download before garbage collection.
+// The other collection's reference keeps the already shared track alive.
+{
+  let trackStarted;
+  const inFlight = new Promise(resolve => { trackStarted = resolve; });
+  const { store, manager } = setup({ fetchTrack: async (track, signal) => {
+    if (track.id === 11) return { chunks: body(10), contentLength: 10 };
+    return new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      trackStarted();
+    });
+  } });
+  await manager.download(playlist(1, [11]));
+  const job = manager.download(playlist('album:1', [11, 22]));
+  await inFlight;
+  await manager.remove('album:1');
+  assert.equal((await job).stopped, 'paused');
+  assert.equal(await manager.getPlaylist('album:1'), null);
+  assert.ok(manager.has(11));
+  assert.ok(!manager.has(22));
+  assert.ok(![...store.chunks.keys()].some(key => key.startsWith('22:')));
 }
 
 // The body is written in bounded chunks and reassembled for playback.
@@ -117,6 +220,31 @@ const playlist = (id, ids) => ({ id, name: `P${id}`, tracks: ids.map(t => ({ id:
   assert.equal([...store.chunks.keys()].some(key => key.startsWith('11:')), false, 'Audio of removed tracks is deleted');
   assert.equal(await manager.getPlaylist(1), null);
   assert.equal((await manager.listPlaylists()).length, 1);
+}
+
+// Albums are saved under their own "album:<id>" key: they never show up as
+// playlists, keep their page details, and share tracks with playlists.
+{
+  const { manager } = setup();
+  const jobs = [];
+  manager.onChange(job => jobs.push(job && job.playlistId));
+  await manager.download(playlist(5, [11, 22]));
+  await manager.download({ id: 'album:5', name: 'LP', info: { id: 5, title: 'LP', artist_name: 'X' },
+    tracks: [{ id: 22, title: 'T22' }, { id: 33, title: 'T33' }] });
+  assert.ok(jobs.includes('album:5'), 'Album jobs keep the string key');
+  const album = await manager.getPlaylist('album:5');
+  assert.equal(album.id, 'album:5');
+  assert.equal(album.info.artist_name, 'X');
+  assert.equal((await manager.getPlaylist(5)).name, 'P5', 'Playlist 5 and album 5 do not collide');
+  assert.deepEqual((await manager.listPlaylists()).map(p => p.id), [5]);
+  assert.deepEqual((await manager.listAlbums()).map(a => a.id), ['album:5']);
+  await manager.remove('album:5');
+  assert.equal(manager.has(33), false, 'Album-only tracks are freed');
+  assert.equal(manager.has(22), true, 'Tracks a playlist still uses are kept');
+  assert.equal(await manager.getPlaylist('album:5'), null);
+  await manager.download(playlist(6, [44]));
+  await manager.remove(5);
+  assert.equal(manager.has(22), false);
 }
 
 // Re-downloading a playlist that lost tracks on the server frees them, unless
@@ -191,7 +319,7 @@ const playlist = (id, ids) => ({ id, name: `P${id}`, tracks: ids.map(t => ({ id:
 // A full disk while saving the playlist manifest reports quota, not a crash.
 {
   const { store, manager } = setup();
-  store.putPlaylist = async () => { const e = new Error('full'); e.name = 'QuotaExceededError'; throw e; };
+  store.replaceManifest = async () => { const e = new Error('full'); e.name = 'QuotaExceededError'; throw e; };
   const result = await manager.download(playlist(1, [11]));
   assert.equal(result.stopped, 'quota');
   assert.equal(manager.job(), null);
@@ -237,13 +365,13 @@ const playlist = (id, ids) => ({ id, name: `P${id}`, tracks: ids.map(t => ({ id:
   assert.equal(manager.has(33), false);
 }
 
-// pause() stops after the current track; job() reports progress meanwhile.
+// A pause during a response that ignores abort still prevents committing it.
 {
   let manager;
   const seen = [];
   ({ manager } = setup({ fetchTrack: async track => {
     seen.push({ ...manager.job() });
-    if (track.id === 11) manager.pause();
+    if (track.id === 22) manager.pause();
     return { chunks: body(1), contentLength: 1, type: 'audio/flac' };
   } }));
   const events = [];

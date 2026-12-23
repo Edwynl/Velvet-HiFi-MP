@@ -36,7 +36,7 @@ function renderCardsOnDemand(container, items, cardFactory, batchSize = 24) {
   observer.observe(sentinel);
 }
 
-function makeAlbumCard(album) {
+function makeAlbumCard(album, { play = null, playable = true } = {}) {
   const div = document.createElement('div');
   div.className = 'card';
   const isFav = album.is_favorite;
@@ -51,9 +51,9 @@ function makeAlbumCard(album) {
       <img src="${thumbUrl}" alt="" onerror="handleImgError(this, '${fullUrl}')" onload="handleImgLoad(this)"
            loading="lazy" decoding="async">
       <div class="card-art-placeholder"></div>
-      <div class="card-play-btn">
+      ${playable ? `<div class="card-play-btn">
         <svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
-      </div>
+      </div>` : ''}
       ${isFav ? '<div class="card-fav-btn" style="position:absolute;top:6px;right:6px;background:rgba(0,0,0,0.6);border-radius:50%;width:24px;height:24px;display:flex;align-items:center;justify-content:center;color:#ff6b6b;font-size:14px;pointer-events:none">♥</div>' : ''}
     </div>
     <div class="card-title-row" style="display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0">
@@ -66,10 +66,14 @@ function makeAlbumCard(album) {
     state.prevView = state.view;
     navigate('album', { id: album.id });
   });
-  div.querySelector('.card-play-btn').addEventListener('click', async e => {
+  div.querySelector('.card-play-btn')?.addEventListener('click', async e => {
     e.stopPropagation();
+    if (play) {
+      play();
+      return;
+    }
     const data = await api(`/albums/${album.id}`);
-    if (data.tracks?.length) playTrack(data.tracks[0], data.tracks, 0);
+    if (data?.tracks?.length) playTrack(data.tracks[0], data.tracks, 0);
   });
   return div;
 }

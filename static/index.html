@@ -7933,6 +7933,7 @@ async function activateZone(zone, transferPlayback = true) {
 
   await stopCurrentOutput();
 
+  browserOfflineQueue = null;
   if (zone.type === 'cast') {
     state.outputMode = 'cast';
     state.castDevice = zone;
@@ -9612,6 +9613,7 @@ document.addEventListener('visibilitychange', () => {
 // its blob: URL unless server-side EQ or upsampling is on; then it streams, and
 // the local copy is only the fallback for when the server cannot be reached.
 let browserForceLocal = false;
+let browserOfflineQueue = null;
 let offlineCopyToastTrackId = null;
 window.addEventListener('online', () => { browserForceLocal = false; });
 
@@ -9621,7 +9623,7 @@ function browserHasServerProcessing() {
 }
 
 function browserPrefersLocal() {
-  return browserForceLocal || !browserHasServerProcessing();
+  return state.queue === browserOfflineQueue || browserForceLocal || !browserHasServerProcessing();
 }
 
 // The fallback lasts until the server answers again. Tailscale dropping
@@ -9697,12 +9699,25 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
   const isCurrent = () => isCurrentBrowserPlayback(playbackToken, epoch);
   if (!isCurrent()) return false;
   cancelBrowserPlaybackRecovery();
+  const localOnly = state.queue === browserOfflineQueue;
   // Warm local copies (see playTrack) keep play() synchronous within the tap.
   const wantsLocal = !!window.VelvetOffline?.has(track.id) && browserPrefersLocal();
   let localUrl = wantsLocal ? localPlaybackUrl(track.id) : '';
   const localWasAwaited = wantsLocal && !localUrl;
   if (localWasAwaited) localUrl = await window.VelvetOffline.load(track.id).catch(() => '');
   if (!isCurrent()) return false;
+  if (localOnly && !localUrl) {
+    clearDspStartupHealthCheck();
+    markExpectedBrowserPause();
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    window.VelvetOffline?.pin?.(null);
+    state.playing = false;
+    updatePlayBtnUI();
+    showToast('This audio is unavailable offline. Download it again when connected.');
+    return false;
+  }
   // Synchronous whenever a credential response delivered a ticket. Awaiting
   // is a last resort (ticket expired while the page slept); if the browser
   // then refuses play() for lack of a fresh gesture, ask for one more tap.
@@ -9823,7 +9838,7 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
   return true;
 }
 
-async function playTrack(track, queue, idx, { resume = false } = {}) {
+async function playTrack(track, queue, idx, { resume = false, localOnly = false } = {}) {
   const playbackToken = ++browserPlaybackToken;
   // Leaving the confirmed cast track: keep its queue as it is now (shuffled,
   // or synced to its album since) to go back to if the new cast fails.
@@ -9832,7 +9847,9 @@ async function playTrack(track, queue, idx, { resume = false } = {}) {
     state.castConfirmedTrack = state.currentTrack;
     state.castConfirmedQueue.queue = state.queue;
   }
+  if (queue && queue !== state.queue) browserOfflineQueue = null;
   state.queue    = queue || state.queue;
+  if (localOnly) browserOfflineQueue = state.queue;
   state.queueIdx = idx   !== undefined ? idx : state.queueIdx;
   // Prepare blob: URLs for this track and the next so neither a tap nor the
   // lock-screen advance has to wait on IndexedDB before play().
@@ -10716,6 +10733,7 @@ UI['btn-shuffle'].addEventListener('click', () => {
   UI['mobile-btn-shuffle'].style.color = colored;
   if (state.shuffle) {
     const shuffled = shuffleArray(state.queue);
+    if (state.queue === browserOfflineQueue) browserOfflineQueue = shuffled;
     state.queue = shuffled;
     state.queueIdx = 0;
     showToast('Shuffle on');

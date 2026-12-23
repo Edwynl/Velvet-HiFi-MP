@@ -1,8 +1,9 @@
-/* VELVET offline-store: playlists downloaded to this device for offline playback.
+/* VELVET offline-store: playlists and albums downloaded to this device for offline playback.
  * Classic script (globals) like the other extracted modules.
  *
- * Tracks are stored once per track id; playlists are manifests that reference
- * them, so removing one playlist never deletes a track another still uses.
+ * Tracks are stored once per track id; playlists and albums are manifests
+ * that reference them, so removing one never deletes a track another still
+ * uses. Playlists are keyed by their numeric id, albums by "album:<id>".
  * Audio is streamed into IndexedDB in bounded chunks (a hi-res FLAC or a
  * transcoded WAV can be hundreds of MB; holding it whole in memory gets the
  * PWA killed on iOS) and reassembled as one Blob of disk-backed parts.
@@ -16,14 +17,32 @@ const OFFLINE_FETCH_ATTEMPTS = 3;
 const OFFLINE_CHUNK_BYTES = 4 * 1024 * 1024;
 const OFFLINE_RETRY_DELAYS_MS = [1000, 3000];
 
+// Album manifests share the playlists store under a string key.
+const offlineManifestKey = id => (String(id).startsWith('album:') ? String(id) : Number(id));
+const isOfflineAlbumKey = id => typeof id === 'string';
+
+function unreferencedOfflineTracks(manifests, id, replacement) {
+  const previous = manifests.find(manifest => manifest.id === id);
+  if (!previous) return [];
+  const remaining = new Set(replacement?.trackIds);
+  manifests.forEach(manifest => {
+    if (manifest.id !== id) manifest.trackIds.forEach(trackId => remaining.add(trackId));
+  });
+  return [...new Set(previous.trackIds)].filter(trackId => !remaining.has(trackId));
+}
+
 function createOfflineManager({
   store, fetchTrack, createObjectURL, revokeObjectURL, persist = null,
   sleep = ms => new Promise(resolve => setTimeout(resolve, ms)),
+  withWriteLock = action => action(),
 }) {
-  const stored = new Set();
+  const stored = new Map(); // id -> committed record
+  const manifests = new Map();
   const warmUrls = new Map(); // track id -> object URL; insertion order is least recent first
   const listeners = new Set();
   let current = null;
+  let initializing = null;
+  let writes = Promise.resolve();
   // The track <audio> is playing from its blob: URL. That URL is never revoked
   // while pinned; a removal parks it here until another track takes over.
   let pinnedId = null;
@@ -35,6 +54,25 @@ function createOfflineManager({
     listeners.forEach(listener => { try { listener(job); } catch (error) { console.warn('[VELVET] offline listener', error); } });
   };
   const isQuotaError = error => error?.name === 'QuotaExceededError';
+
+  function write(action) {
+    const result = writes.then(() => withWriteLock(action));
+    writes = result.catch(() => {});
+    return result;
+  }
+
+  async function refreshIndex() {
+    const [tracks, collections] = await Promise.all([store.listTracks(), store.listPlaylists()]);
+    const available = new Map(tracks.filter(record => !record.damaged).map(record => [record.id, record]));
+    for (const [id, record] of stored) {
+      const latest = available.get(id);
+      if (latest && latest.savedAt === record.savedAt) available.set(id, record);
+      else forget(id);
+    }
+    available.forEach((record, id) => stored.set(id, record));
+    manifests.clear();
+    collections.forEach(collection => manifests.set(collection.id, collection));
+  }
 
   // Streams one track into chunks; resolves its metadata record once the
   // whole body arrived and passed the size checks. Partial chunks are removed.
@@ -60,6 +98,8 @@ function createOfflineManager({
         if (partBytes >= OFFLINE_CHUNK_BYTES) await flush();
       }
       await flush();
+      if (signal.aborted) throw signal.reason || new Error('Download paused');
+      if (!size) throw new Error('Empty download');
       if (contentLength != null && size !== contentLength) {
         throw new Error(`Incomplete download: ${size}/${contentLength} bytes`);
       }
@@ -103,20 +143,22 @@ function createOfflineManager({
     else release(url);
   }
 
-  // Deletes the given tracks unless an offline playlist still references them.
-  async function deleteUnreferenced(trackIds) {
-    const stillUsed = new Set();
-    (await store.listPlaylists()).forEach(other => other.trackIds.forEach(trackId => stillUsed.add(trackId)));
-    const orphans = trackIds.filter(trackId => !stillUsed.has(trackId));
-    if (!orphans.length) return;
-    await store.deleteTracks(orphans);
-    orphans.forEach(forget);
+  async function replaceManifest(id, replacement) {
+    const removed = await store.replaceManifest(id, replacement);
+    if (replacement) manifests.set(id, replacement);
+    else manifests.delete(id);
+    removed.forEach(forget);
   }
 
   const manager = {
-    async init() {
-      (await store.listTrackIds()).forEach(id => stored.add(Number(id)));
-      emit(); // Pages rendered before the index loaded refresh their buttons and markers.
+    init() {
+      if (!initializing) {
+        initializing = refreshIndex().then(emit).catch(error => {
+          initializing = null;
+          throw error;
+        });
+      }
+      return initializing;
     },
 
     has: id => stored.has(Number(id)),
@@ -131,12 +173,22 @@ function createOfflineManager({
         warmUrls.set(id, existing);
         return existing;
       }
-      if (!stored.has(id)) return '';
-      const record = await store.getTrack(id);
-      const parts = record ? await store.getChunks(id) : [];
-      if (!parts.length) return '';
+      const expected = stored.get(id);
+      if (!expected) return '';
+      const [record, chunks] = await store.getTrackData(id);
+      if (stored.get(id) !== expected) return '';
+      if (!record || record.damaged || record.size <= 0 || chunks.length !== record.chunks
+          || chunks.some((chunk, index) => chunk.index !== index || !chunk.blob?.size)
+          || chunks.reduce((total, chunk) => total + chunk.blob.size, 0) !== record.size) {
+        forget(id);
+        emit();
+        if (record && !record.damaged) {
+          await store.markDamaged(record).catch(() => {});
+        }
+        return '';
+      }
       if (warmUrls.has(id)) return manager.load(id); // A concurrent load won the race.
-      const url = createObjectURL(new Blob(parts, { type: record.type || '' }));
+      const url = createObjectURL(new Blob(chunks.map(chunk => chunk.blob), { type: record.type || '' }));
       warmUrls.set(id, url);
       while (warmUrls.size > OFFLINE_WARM_LIMIT) {
         const oldestId = [...warmUrls.keys()].find(key => key !== pinnedId);
@@ -164,7 +216,13 @@ function createOfflineManager({
     status(playlist) {
       const total = playlist.tracks.length;
       const downloaded = playlist.tracks.filter(track => manager.has(track.id)).length;
-      return { total, downloaded, missing: total - downloaded };
+      const manifest = manifests.get(offlineManifestKey(playlist.id));
+      const saved = !!manifest;
+      const synced = saved && manifest.trackIds.length === total
+        && playlist.tracks.every((track, index) => Number(track.id) === manifest.trackIds[index])
+        && (playlist.name || '') === manifest.name
+        && (playlist.description || '') === (manifest.description || '');
+      return { total, downloaded, missing: total - downloaded, saved, synced };
     },
 
     job: snapshot,
@@ -183,17 +241,20 @@ function createOfflineManager({
 
     async download(playlist) {
       if (current) return { downloaded: 0, failed: 0, stopped: 'busy' };
-      const playlistId = Number(playlist.id);
+      const playlistId = offlineManifestKey(playlist.id);
       const trackIds = playlist.tracks.map(track => Number(track.id));
-      current = { playlistId, done: 0, total: trackIds.length, paused: false, controller: new AbortController() };
+      const job = current = { playlistId, done: 0, total: trackIds.length, paused: false, controller: new AbortController() };
       const result = { downloaded: 0, failed: 0, stopped: null };
-      try {
-        const previous = await store.getPlaylist(playlistId);
+      return write(async () => {
+        await manager.init();
+        await refreshIndex();
+        if (job.paused) return { ...result, stopped: 'paused' };
         try {
-          await store.putPlaylist({
+          await replaceManifest(playlistId, {
             id: playlistId,
             name: playlist.name || '',
             description: playlist.description || '',
+            info: playlist.info || null, // Album page details, for opening it offline.
             tracks: playlist.tracks,
             trackIds,
             savedAt: Date.now(),
@@ -203,54 +264,71 @@ function createOfflineManager({
           result.stopped = 'quota';
           return result;
         }
-        // Tracks removed from the playlist on the server since the last download.
-        if (previous) await deleteUnreferenced(previous.trackIds.filter(id => !trackIds.includes(id)));
-        current.done = trackIds.filter(id => stored.has(id)).length;
+        const occurrences = new Map();
+        trackIds.forEach(id => occurrences.set(id, (occurrences.get(id) || 0) + 1));
+        job.done = trackIds.filter(id => stored.has(id)).length;
         emit();
+        const attempted = new Set();
         for (const track of playlist.tracks) {
           const id = Number(track.id);
-          if (stored.has(id)) continue;
-          if (current.paused) { result.stopped = 'paused'; break; }
+          if (stored.has(id) || attempted.has(id)) continue;
+          if (job.paused) { result.stopped = 'paused'; break; }
+          attempted.add(id);
+          let record;
           try {
-            const record = await saveWithRetries(track, current);
+            record = await saveWithRetries(track, job);
             await store.putTrack(record).catch(async error => {
               await store.deleteChunks(id).catch(() => {}); // No record means no track: free its audio.
               throw error;
             });
           } catch (error) {
-            if (current.paused) { result.stopped = 'paused'; break; }
+            if (job.paused) { result.stopped = 'paused'; break; }
             if (isQuotaError(error)) { result.stopped = 'quota'; break; }
             console.warn('[VELVET] offline download skipped track', id, error?.message || error);
             result.failed++;
             continue;
           }
-          stored.add(id);
+          stored.set(id, record);
           result.downloaded++;
-          current.done++;
+          job.done += occurrences.get(id);
           emit();
         }
-      } finally {
+        return result;
+      }).finally(() => {
         current = null;
         emit();
-      }
-      if (result.downloaded && persist) {
-        try { await persist(); } catch { /* Best effort: storage may still be evicted. */ }
-      }
-      return result;
+      }).then(async outcome => {
+        if (outcome.downloaded && persist) {
+          try { await persist(); } catch { /* Best effort: storage may still be evicted. */ }
+        }
+        return outcome;
+      });
     },
 
     async remove(playlistId) {
-      const id = Number(playlistId);
-      const manifest = await store.getPlaylist(id);
-      await store.deletePlaylist(id);
-      if (!manifest) return;
-      await deleteUnreferenced(manifest.trackIds);
-      emit();
+      const id = offlineManifestKey(playlistId);
+      if (current?.playlistId === id) manager.pause();
+      await write(async () => {
+        await manager.init();
+        await replaceManifest(id, null);
+        emit();
+      });
     },
 
-    getPlaylist: playlistId => store.getPlaylist(Number(playlistId)),
+    async getPlaylist(playlistId) {
+      await manager.init();
+      return store.getPlaylist(offlineManifestKey(playlistId));
+    },
 
-    listPlaylists: () => store.listPlaylists(),
+    async listPlaylists() {
+      await manager.init();
+      return (await store.listPlaylists()).filter(saved => !isOfflineAlbumKey(saved.id));
+    },
+
+    async listAlbums() {
+      await manager.init();
+      return (await store.listPlaylists()).filter(saved => isOfflineAlbumKey(saved.id));
+    },
 
     async usage() {
       return (await store.listTracks()).reduce((total, record) => total + (record.size || 0), 0);
@@ -279,32 +357,47 @@ function createIdbOfflineStore(idb, name = 'velvet-offline') {
     return new Promise((resolve, reject) => {
       const tx = db.transaction(storeNames, mode);
       const request = operation(tx);
-      let result;
-      if (request) request.onsuccess = () => { result = request.result; };
-      tx.oncomplete = () => resolve(result);
-      tx.onerror = tx.onabort = () => reject(tx.error || request?.error);
+      tx.oncomplete = () => resolve(Array.isArray(request) ? request.map(item => item.result) : request?.result);
+      tx.onabort = () => reject(tx.error || new Error('Offline storage transaction failed'));
     });
   };
   const chunkRange = id => IDBKeyRange.bound([id, 0], [id, Infinity]);
   return {
-    listTrackIds: () => run('tracks', 'readonly', tx => tx.objectStore('tracks').getAllKeys()).then(keys => keys || []),
     listTracks: () => run('tracks', 'readonly', tx => tx.objectStore('tracks').getAll()).then(values => values || []),
-    getTrack: id => run('tracks', 'readonly', tx => tx.objectStore('tracks').get(id)).then(value => value || null),
     putTrack: record => run('tracks', 'readwrite', tx => tx.objectStore('tracks').put(record)),
     putChunk: record => run('chunks', 'readwrite', tx => tx.objectStore('chunks').put(record)),
-    getChunks: id => run('chunks', 'readonly', tx => tx.objectStore('chunks').getAll(chunkRange(id)))
-      .then(values => (values || []).map(value => value.blob)),
-    deleteChunks: id => run('chunks', 'readwrite', tx => tx.objectStore('chunks').delete(chunkRange(id))),
-    deleteTracks: ids => run(['tracks', 'chunks'], 'readwrite', tx => {
-      ids.forEach(id => {
-        tx.objectStore('tracks').delete(id);
-        tx.objectStore('chunks').delete(chunkRange(id));
-      });
+    getTrackData: id => run(['tracks', 'chunks'], 'readonly', tx => [
+      tx.objectStore('tracks').get(id),
+      tx.objectStore('chunks').getAll(chunkRange(id)),
+    ]),
+    markDamaged: record => run('tracks', 'readwrite', tx => {
+      const tracks = tx.objectStore('tracks');
+      const read = tracks.get(record.id);
+      read.onsuccess = () => {
+        const latest = read.result;
+        if (latest?.savedAt === record.savedAt) tracks.put({ ...latest, damaged: true });
+      };
     }),
+    deleteChunks: id => run('chunks', 'readwrite', tx => tx.objectStore('chunks').delete(chunkRange(id))),
     listPlaylists: () => run('playlists', 'readonly', tx => tx.objectStore('playlists').getAll()).then(values => values || []),
     getPlaylist: id => run('playlists', 'readonly', tx => tx.objectStore('playlists').get(id)).then(value => value || null),
-    putPlaylist: record => run('playlists', 'readwrite', tx => tx.objectStore('playlists').put(record)),
-    deletePlaylist: id => run('playlists', 'readwrite', tx => tx.objectStore('playlists').delete(id)),
+    async replaceManifest(id, replacement) {
+      let removed;
+      await run(['playlists', 'tracks', 'chunks'], 'readwrite', tx => {
+        const collections = tx.objectStore('playlists');
+        const read = collections.getAll();
+        read.onsuccess = () => {
+          removed = unreferencedOfflineTracks(read.result, id, replacement);
+          if (replacement) collections.put(replacement);
+          else collections.delete(id);
+          removed.forEach(trackId => {
+            tx.objectStore('tracks').delete(trackId);
+            tx.objectStore('chunks').delete(chunkRange(trackId));
+          });
+        };
+      });
+      return removed;
+    },
   };
 }
 
@@ -326,6 +419,9 @@ if (typeof window !== 'undefined' && window.indexedDB) {
   let getTicket = async () => '';
   const manager = createOfflineManager({
     store: createIdbOfflineStore(window.indexedDB),
+    withWriteLock: action => window.navigator.locks
+      ? window.navigator.locks.request('velvet-offline', action)
+      : action(),
     // The plain stream URL: original file for browser-playable codecs, the
     // server's stereo compatibility stream otherwise. Never DSP or upsampled.
     async fetchTrack(track, signal) {
@@ -333,7 +429,11 @@ if (typeof window !== 'undefined' && window.indexedDB) {
       const url = `/api/stream/${encodeURIComponent(track.id)}?upsample=none` +
         (ticket ? `&ticket=${encodeURIComponent(ticket)}` : '');
       const response = await fetch(url, { cache: 'no-store', signal });
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
+      const type = (response.headers.get('Content-Type') || '').split(';')[0].trim();
+      if (response.status !== 200 || !response.body || !/^(audio\/|application\/(ogg|octet-stream)$)/i.test(type)) {
+        response.body?.cancel().catch(() => {});
+        throw new Error(`Expected a full audio response (HTTP ${response.status})`);
+      }
       const length = Number(response.headers.get('Content-Length'));
       const contentLength = Number.isFinite(length) && length > 0 ? length : null;
       let minBytes = null;
@@ -343,13 +443,12 @@ if (typeof window !== 'undefined' && window.indexedDB) {
         // cut-off transcode cannot be told from a complete one.
         const duration = Number(track.duration);
         const rate = Number(track.sample_rate);
-        if (!(duration > 0 && rate > 0)) {
+        if (response.headers.get('X-Output-Mode') !== 'CompatibilityTranscode' || !(duration > 0 && rate > 0)) {
           response.body.cancel().catch(() => {});
           throw new Error('Cannot verify a download without a length');
         }
         minBytes = Math.floor(Math.max(0, duration * 0.98 - 0.5) * rate * 8);
       }
-      const type = (response.headers.get('Content-Type') || '').split(';')[0].trim();
       return { chunks: readResponseChunks(response.body), contentLength, minBytes, type };
     },
     createObjectURL: blob => URL.createObjectURL(blob),
