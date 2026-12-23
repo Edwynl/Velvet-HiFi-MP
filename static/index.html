@@ -7906,6 +7906,7 @@ async function stopCurrentOutput() {
   } else if (isNativeZone()) {
     await api('/playback/stop', { method: 'POST' });
   } else {
+    invalidateBrowserPlayback();
     markExpectedBrowserPause();
     audio.pause();
   }
@@ -9003,6 +9004,7 @@ let audioDataArrayR = null;
 let vuSilentGain = null; // Pull the analyser graph silently to the destination.
 let channelSplitter = null; // ChannelSplitterNode for L/R separation
 let browserPlaybackToken = 0;
+let browserPlaybackAttempt = null;
 let browserStreamOffset = 0;
 let browserDspContainer = 'flac';
 let browserDspFailure = null;
@@ -9271,7 +9273,8 @@ function attemptDspAutoFallback(reason = 'stream-error') {
 }
 
 function canRecoverBrowserPlayback() {
-  return isBrowserZone() && !!state.currentTrack && !!state.playing;
+  return isBrowserZone() && !!state.currentTrack && !!state.playing
+    && !(browserPlaybackAttempt?.offlineRecovery && isCurrentBrowserAttempt(browserPlaybackAttempt));
 }
 
 function scheduleBrowserPlaybackRecovery(reason, { delayMs = browserPlaybackRecoveryConfig.stallDelayMs, force = false } = {}) {
@@ -9649,23 +9652,24 @@ function probeServerReachable(timeoutMs = 3000) {
 // A streamed track with a local copy failed (play() rejected or a media
 // error). Resolves { outcome, played }: 'local' after switching to the copy
 // because the server is unreachable (played: that playback's result),
-// 'reachable' when the stream itself is the problem, or 'stale' when another
-// track took over. Both failure paths share one probe and one local restart.
-let offlineFallbackProbe = null;
-let offlineFallbackPlayback = null;
-function fallBackToOfflineCopy(track, resumeTime) {
-  if (!offlineFallbackProbe) {
-    offlineFallbackProbe = probeServerReachable().finally(() => { offlineFallbackProbe = null; });
-  }
-  return offlineFallbackProbe.then(reachable => {
-    if (state.currentTrack && state.currentTrack.id !== track.id) return { outcome: 'stale', played: null };
-    if (reachable) return { outcome: 'reachable', played: null };
-    if (!browserForceLocal) {
+// 'reachable' when the stream itself is the problem, or 'stale' when the
+// playback intent has changed. Both failure paths share the same recovery.
+function fallBackToOfflineCopy(attempt, resumeTime) {
+  if (!attempt.offlineRecovery) {
+    cancelBrowserPlaybackRecovery();
+    clearDspStartupHealthCheck();
+    attempt.offlineRecovery = probeServerReachable().then(reachable => {
+      if (!isCurrentBrowserAttempt(attempt)) return { outcome: 'stale' };
+      if (reachable) {
+        attempt.offlineRecovery = null;
+        return { outcome: 'reachable' };
+      }
       browserForceLocal = true;
-      offlineFallbackPlayback = startBrowserPlayback(track, { resumeTime }).catch(() => false);
-    }
-    return { outcome: 'local', played: offlineFallbackPlayback };
-  });
+      const played = startBrowserPlayback(attempt.track, { resumeTime, token: attempt.token }).catch(() => false);
+      return { outcome: 'local', played };
+    });
+  }
+  return attempt.offlineRecovery;
 }
 
 function canFallBackToOfflineCopy(track) {
@@ -9673,13 +9677,32 @@ function canFallBackToOfflineCopy(track) {
     !String(audio.src).startsWith('blob:');
 }
 
+function isCurrentBrowserPlayback(token, epoch) {
+  return token === browserPlaybackToken && epoch === state.zoneEpoch && isBrowserZone();
+}
+
+function isCurrentBrowserAttempt(attempt) {
+  return attempt === browserPlaybackAttempt && isCurrentBrowserPlayback(attempt.token, attempt.epoch);
+}
+
+function invalidateBrowserPlayback() {
+  browserPlaybackToken++;
+  cancelBrowserPlaybackRecovery();
+  clearDspStartupHealthCheck();
+}
+
 async function startBrowserPlayback(track, { resumeTime = null, token = null } = {}) {
   const playbackToken = token ?? ++browserPlaybackToken;
+  const epoch = state.zoneEpoch;
+  const isCurrent = () => isCurrentBrowserPlayback(playbackToken, epoch);
+  if (!isCurrent()) return false;
+  cancelBrowserPlaybackRecovery();
   // Warm local copies (see playTrack) keep play() synchronous within the tap.
   const wantsLocal = !!window.VelvetOffline?.has(track.id) && browserPrefersLocal();
   let localUrl = wantsLocal ? localPlaybackUrl(track.id) : '';
   const localWasAwaited = wantsLocal && !localUrl;
   if (localWasAwaited) localUrl = await window.VelvetOffline.load(track.id).catch(() => '');
+  if (!isCurrent()) return false;
   // Synchronous whenever a credential response delivered a ticket. Awaiting
   // is a last resort (ticket expired while the page slept); if the browser
   // then refuses play() for lack of a fresh gesture, ask for one more tap.
@@ -9693,7 +9716,7 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
   const streamOffset = !localUrl && Number.isFinite(resumeTime) && resumeTime > 0 && browserStreamNeedsOffset(track) ? resumeTime : 0;
   const targetUrl = localUrl ||
     streamUrl(track.id, undefined, ticket) + (streamOffset ? `&start=${encodeURIComponent(streamOffset)}` : '');
-  if (playbackToken !== browserPlaybackToken) return false;
+  if (!isCurrent()) return false;
   // The URL <audio> is about to use must outlive removals and warm() eviction.
   window.VelvetOffline?.pin?.(localUrl ? track.id : null);
   if (localUrl && browserHasServerProcessing() && offlineCopyToastTrackId !== track.id) {
@@ -9702,7 +9725,6 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
   }
   clearDspStartupHealthCheck();
 
-  cancelBrowserPlaybackRecovery();
   markExpectedBrowserPause(1200);
   audio.pause();
 
@@ -9717,12 +9739,13 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
   browserStreamOffset = streamOffset;
   audio.load();
 
+  const attempt = browserPlaybackAttempt = { track, token: playbackToken, epoch };
   audio.src = targetUrl;
   audio.load();
 
   if (!streamOffset && Number.isFinite(resumeTime) && resumeTime > 0) {
     const seekAfterMetadata = () => {
-      if (playbackToken !== browserPlaybackToken) return;
+      if (!isCurrentBrowserAttempt(attempt)) return;
       try {
         const safeTime = audio.duration
           ? Math.min(resumeTime, Math.max(0, audio.duration - 0.25))
@@ -9742,23 +9765,30 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
 
   try {
     await audio.play();
+    if (isCurrent() && attempt.offlineRecovery) {
+      const { outcome, played } = await attempt.offlineRecovery;
+      if (outcome === 'local') return (await played) === true;
+    }
+    if (!isCurrentBrowserAttempt(attempt)) return false;
     // Keep VU audio in sync with the new playback state / src
     syncVUAudioToPlayback();
     if (!localUrl) scheduleDspStartupHealthCheck(playbackToken);
   } catch (error) {
-    if (playbackToken !== browserPlaybackToken) return false;
+    if (!isCurrent()) return false;
+    attempt.playRejected = true;
     reportBrowserAudio('play-rejected', error);
     // An unreachable server is not an EQ codec problem: try the local copy
     // before the EQ fallback below changes the container or turns EQ off.
-    if (canFallBackToOfflineCopy(track) && error?.name !== 'NotAllowedError') {
-      const { outcome, played } = await fallBackToOfflineCopy(track, resumeTime);
+    if (attempt.offlineRecovery || (!attempt.mediaErrorHandled && isCurrentBrowserAttempt(attempt) &&
+        canFallBackToOfflineCopy(track) && error?.name !== 'NotAllowedError')) {
+      const { outcome, played } = await fallBackToOfflineCopy(attempt, resumeTime);
       // Report the local playback's result: callers must not announce a
       // failure while the copy is playing.
       if (outcome === 'local') return (await played) === true;
       if (outcome === 'stale') return false;
     }
-    if (playbackToken !== browserPlaybackToken) return false;
-    if (state.dspProfile && !localUrl) {
+    if (!isCurrentBrowserAttempt(attempt)) return false;
+    if (state.dspProfile && !localUrl && !attempt.mediaErrorHandled) {
       const errorMessage = String(error?.message || '').toLowerCase();
       const likelyUnsupported =
         errorMessage.includes('not supported') ||
@@ -9768,7 +9798,7 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
       const failures = noteDspError(state.dspProfile);
       if (likelyUnsupported || failures >= 2) {
         attemptDspAutoFallback(likelyUnsupported ? 'play-rejected-unsupported' : 'play-rejected');
-        if (playbackToken !== browserPlaybackToken) return false;
+        if (!isCurrentBrowserAttempt(attempt)) return false;
       }
     }
     console.warn('[VELVET] Browser playback failed:', error?.message || error);
@@ -9784,7 +9814,7 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
     return false;
   }
 
-  if (playbackToken !== browserPlaybackToken) return false;
+  if (!isCurrentBrowserAttempt(attempt)) return false;
 
   state.playing = true;
   noteBrowserPlaybackProgress();
@@ -10364,6 +10394,7 @@ audio.addEventListener('timeupdate', () => {
 
 audio.addEventListener('playing', () => {
   if (!isBrowserZone()) return;
+  if (browserPlaybackAttempt && !isCurrentBrowserAttempt(browserPlaybackAttempt)) return;
   if (state.dspProfile) reportBrowserAudio('playing');
   state.playing = true;
   clearDspStartupHealthCheck();
@@ -10419,14 +10450,22 @@ audio.addEventListener('pause', () => {
 });
 
 audio.addEventListener('error', () => {
+  if (!isBrowserZone()) return;
+  const attempt = browserPlaybackAttempt;
+  if (attempt && !isCurrentBrowserAttempt(attempt)) return;
   reportBrowserAudio('media-error');
   const errCode = Number(audio.error?.code || 0);
-  const track = state.currentTrack;
   // A downloaded track streaming with EQ: if the server is gone (Tailscale
   // dropped, no signal), play the local copy instead of retrying the stream.
-  if (isBrowserZone() && canFallBackToOfflineCopy(track)) {
-    fallBackToOfflineCopy(track, browserPlaybackPosition()).then(outcome => {
-      if (outcome === 'reachable') handleBrowserAudioError(errCode);
+  if (attempt && (attempt.offlineRecovery || canFallBackToOfflineCopy(attempt.track))) {
+    if (attempt.playRejected || attempt.mediaErrorPending) return;
+    attempt.mediaErrorPending = true;
+    fallBackToOfflineCopy(attempt, browserPlaybackPosition()).then(({ outcome }) => {
+      attempt.mediaErrorPending = false;
+      if (outcome === 'reachable' && !attempt.playRejected && isCurrentBrowserAttempt(attempt)) {
+        attempt.mediaErrorHandled = true;
+        handleBrowserAudioError(errCode);
+      }
     });
     return;
   }
@@ -10513,6 +10552,38 @@ window.addEventListener('pageshow', () => {
 
 // DO NOT add initAudioAnalyser() here.
 // See "AudioContext / VU Meter Notes" above.
+async function resumeBrowserPlayback({ showFailure = false } = {}) {
+  if (!isBrowserZone() || !state.currentTrack) return;
+  const track = state.currentTrack;
+  const token = ++browserPlaybackToken;
+  const epoch = state.zoneEpoch;
+  const attempt = browserPlaybackAttempt = { track, token, epoch };
+  cleanupSuspendedAudioContextIfNeeded();
+  audio.playbackRate = 1.0;
+  try {
+    await audio.play();
+    if (!isCurrentBrowserAttempt(attempt)) return;
+    state.playing = true;
+    updatePlayBtnUI();
+    updateMediaSession(track);
+  } catch (error) {
+    if (!isCurrentBrowserPlayback(token, epoch)) return;
+    attempt.playRejected = true;
+    if (attempt.offlineRecovery) {
+      const { outcome } = await attempt.offlineRecovery;
+      if (outcome !== 'reachable') return;
+    }
+    if (!isCurrentBrowserAttempt(attempt)) return;
+    console.warn('[VELVET] Resume play failed, retrying stream:', error?.message || error);
+    const recovered = await startBrowserPlayback(track, { token, resumeTime: browserPlaybackPosition() });
+    if (!recovered && isCurrentBrowserPlayback(token, epoch)) {
+      state.playing = false;
+      updatePlayBtnUI();
+      if (showFailure) showToast('Playback resume failed');
+    }
+  }
+}
+
 const togglePlayAction = async () => {
   if (!state.currentTrack) return;
 
@@ -10565,28 +10636,11 @@ const togglePlayAction = async () => {
     return;
   }
 
-  if (audio.paused) {
-    // On mobile, screen recording start/stop or lock screen can leave AudioContext
-    // suspended. Clean it up before playing to prevent the MediaElementSource graph
-    // from causing pitch/speed issues. Also ensures playbackRate stays at 1.0.
-    cleanupSuspendedAudioContextIfNeeded();
-    audio.playbackRate = 1.0;
-    try {
-      await audio.play();
-      state.playing = true;
-      updatePlayBtnUI();
-      if (state.currentTrack) updateMediaSession(state.currentTrack);
-    } catch (error) {
-      console.warn('[VELVET] Resume play failed, retrying stream:', error?.message || error);
-      const resumeTime = browserPlaybackPosition();
-      const recovered = await startBrowserPlayback(state.currentTrack, { resumeTime });
-      if (!recovered) {
-        state.playing = false;
-        updatePlayBtnUI();
-        showToast('Playback resume failed');
-      }
-    }
+  const recoveringOffline = browserPlaybackAttempt?.offlineRecovery && isCurrentBrowserAttempt(browserPlaybackAttempt);
+  if (audio.paused && !(state.playing && recoveringOffline)) {
+    await resumeBrowserPlayback({ showFailure: true });
   } else {
+    invalidateBrowserPlayback();
     markExpectedBrowserPause();
     audio.pause();
     state.playing = false;
@@ -11310,27 +11364,10 @@ function registerMediaSessionActions() {
       console.warn(`[VELVET] MediaSession ${action} unavailable:`, error?.message || error);
     }
   };
-  setMediaAction('play', async () => {
-    cleanupSuspendedAudioContextIfNeeded();
-    audio.playbackRate = 1.0;
-    try {
-      await audio.play();
-      state.playing = true;
-      updatePlayBtnUI();
-      if (state.currentTrack) updateMediaSession(state.currentTrack);
-    } catch (error) {
-      console.warn('[VELVET] MediaSession play failed, retrying stream:', error?.message || error);
-      const resumeTime = browserPlaybackPosition();
-      const recovered = state.currentTrack
-        ? await startBrowserPlayback(state.currentTrack, { resumeTime })
-        : false;
-      if (!recovered) {
-        state.playing = false;
-        updatePlayBtnUI();
-      }
-    }
-  });
+  setMediaAction('play', () => resumeBrowserPlayback());
   setMediaAction('pause', async () => {
+    if (!isBrowserZone()) return;
+    invalidateBrowserPlayback();
     // Clean up suspended AudioContext on pause to prevent broken graph causing
     // pitch/speed issues when resuming later on mobile.
     cleanupSuspendedAudioContextIfNeeded();
