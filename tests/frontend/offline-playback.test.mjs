@@ -79,9 +79,21 @@ async function boot({ offline, playImpl, statusReachable = () => true }) {
       window.requestAnimationFrame = cb => window.setTimeout(() => cb(Date.now()), 0);
       window.cancelAnimationFrame = id => window.clearTimeout(id);
       window.MediaMetadata = class { constructor(data) { Object.assign(this, data); } };
-      window.navigator.mediaSession = { metadata: null, playbackState: 'none', setActionHandler() {} };
-      window.HTMLMediaElement.prototype.play = function play() { seen.play++; return (playImpl || resolvedPlay)(this, window); };
-      window.HTMLMediaElement.prototype.pause = function pause() { this.dispatchEvent(new window.Event('pause')); };
+      window.navigator.mediaSession = {
+        metadata: null, playbackState: 'none', actions: {},
+        setActionHandler(action, handler) { this.actions[action] = handler; },
+      };
+      Object.defineProperty(window.HTMLMediaElement.prototype, 'paused', {
+        get() { return this.testPaused ?? true; },
+      });
+      window.HTMLMediaElement.prototype.play = function play() {
+        seen.play++;
+        return (playImpl || resolvedPlay)(this, window);
+      };
+      window.HTMLMediaElement.prototype.pause = function pause() {
+        this.testPaused = true;
+        this.dispatchEvent(new window.Event('pause'));
+      };
       window.HTMLMediaElement.prototype.load = function load() {};
     },
   });
@@ -96,8 +108,27 @@ function spyToasts(window) {
   return toasts;
 }
 
-const resolvedPlay = el => { el.dispatchEvent(new el.ownerDocument.defaultView.Event('playing')); return Promise.resolve(); };
+const resolvedPlay = el => {
+  el.testPaused = false;
+  el.dispatchEvent(new el.ownerDocument.defaultView.Event('playing'));
+  return Promise.resolve();
+};
 const src = dom => dom.window.eval('audio.src');
+const offlineTrack = { id: 7, title: 'T', artist_name: 'A' };
+const flushEvents = () => new Promise(resolve => setImmediate(resolve));
+
+function deferReachability(window) {
+  const fetch = window.fetch;
+  let probes = 0;
+  let resolve;
+  const pending = new Promise(done => { resolve = done; });
+  window.fetch = (url, opts) => {
+    if (url !== '/api/security/status') return fetch(url, opts);
+    probes++;
+    return pending;
+  };
+  return { resolve: reachable => resolve(json({}, reachable ? 200 : 503)), count: () => probes };
+}
 
 // Startup loads the offline index and hands the module the ticket source.
 {
@@ -198,9 +229,12 @@ const src = dom => dom.window.eval('audio.src');
   await dom.window.playTrack({ id: 7, title: 'T', artist_name: 'A' }, [{ id: 7 }], 0);
   assert.match(src(dom), /\/api\/stream\/7\?/);
   const statusBefore = seen.status;
+  let errors = 0;
+  dom.window.handleBrowserAudioError = () => { errors++; };
   dom.window.eval('audio').dispatchEvent(new dom.window.Event('error'));
-  await waitFor(() => seen.status > statusBefore);
-  await new Promise(resolve => setTimeout(resolve, 50));
+  await flushEvents();
+  assert.equal(seen.status, statusBefore + 1);
+  assert.equal(errors, 1, 'A reachable server leaves media errors to the existing handler');
   assert.equal(dom.window.eval('browserForceLocal'), false);
   assert.match(src(dom), /\/api\/stream\/7\?/);
 
@@ -208,7 +242,110 @@ const src = dom => dom.window.eval('audio.src');
   dom.window.eval('audio').dispatchEvent(new dom.window.Event('error'));
   await waitFor(() => src(dom) === 'blob:local/7');
   assert.equal(dom.window.eval('browserForceLocal'), true);
+  assert.equal(errors, 1, 'Offline fallback does not run the stream error handler');
   dom.window.close();
+}
+
+// Exercise the same track and output actions used by the player while a probe
+// for the old source is pending.
+for (const action of ['cast', 'native', 'pause', 'media-pause', 'replay', 'next']) {
+  const offline = fakeOffline({ stored: [7], warm: { 7: 'blob:local/7' } });
+  const { dom, seen } = await boot({ offline });
+  const window = dom.window;
+  try {
+    window.eval("state.dspProfile = '3'");
+    await window.playTrack(offlineTrack, [offlineTrack], 0);
+    const probe = deferReachability(window);
+    const element = window.eval('audio');
+    element.dispatchEvent(new window.Event('error'));
+    assert.equal(probe.count(), 1);
+    if (action === 'cast' || action === 'native') {
+      window.ensureAdminSession = async () => true;
+      await window.activateZone({ type: action, id: 'target', udn: 'target', name: 'Target' }, false);
+      assert.equal(window.eval('state.outputMode'), action);
+    } else if (action === 'pause') {
+      // A failed source can already report paused while the UI still shows Pause.
+      element.testPaused = true;
+      await window.eval('togglePlayAction()');
+      assert.equal(window.eval('state.playing'), false);
+    } else if (action === 'media-pause') {
+      await window.navigator.mediaSession.actions.pause();
+    } else {
+      const track = action === 'replay' ? offlineTrack : { ...offlineTrack, id: 8 };
+      await window.playTrack(track, [track], 0);
+    }
+    const plays = seen.play;
+    const expectedSource = src(dom);
+    let lateErrors = 0;
+    window.handleBrowserAudioError = () => { lateErrors++; };
+    probe.resolve(action === 'cast');
+    await flushEvents();
+    assert.equal(seen.play, plays, action + ': an old probe cannot restart audio');
+    assert.equal(src(dom), expectedSource, action + ': keep the selected source');
+    assert.equal(window.eval('browserForceLocal'), false, action + ': preserve the next playback preference');
+    assert.equal(lateErrors, 0, action + ': an old probe cannot run stream error recovery');
+  } finally {
+    dom.window.close();
+  }
+}
+
+// The offline copy can still be loading from IndexedDB when Pause takes over.
+{
+  const offline = fakeOffline({ stored: [7] });
+  const { dom, seen } = await boot({ offline });
+  const window = dom.window;
+  try {
+    window.eval("state.dspProfile = '3'");
+    await window.playTrack(offlineTrack, [offlineTrack], 0);
+    const probe = deferReachability(window);
+    let finishLoad;
+    offline.load = () => new Promise(resolve => { finishLoad = resolve; });
+    window.eval('audio').dispatchEvent(new window.Event('error'));
+    probe.resolve(false);
+    await flushEvents();
+    assert.equal(typeof finishLoad, 'function');
+    await window.navigator.mediaSession.actions.pause();
+    finishLoad('blob:local/7');
+    await flushEvents();
+    assert.equal(seen.play, 1);
+    assert.match(src(dom), /\/api\/stream\/7\?/);
+    assert.equal(window.eval('state.playing'), false);
+  } finally {
+    dom.window.close();
+  }
+}
+
+for (const reachable of [true, false]) {
+  let rejectStart;
+  const offline = fakeOffline({ stored: [7], warm: { 7: 'blob:local/7' } });
+  const { dom, seen } = await boot({
+    offline,
+    playImpl: (el, window) => el.src.startsWith('blob:') ? resolvedPlay(el)
+      : new Promise((_, reject) => {
+        rejectStart = () => reject(new window.DOMException('Media source not supported', 'NotSupportedError'));
+      }),
+  });
+  const window = dom.window;
+  try {
+    window.eval("state.dspProfile = '3'");
+    const probe = deferReachability(window);
+    let failures = 0;
+    window.noteDspError = () => ++failures;
+    window.attemptDspAutoFallback = () => false;
+    const started = window.startBrowserPlayback(offlineTrack);
+    const element = window.eval('audio');
+    Object.defineProperty(element, 'error', { configurable: true, get: () => ({ code: 4 }) });
+    element.dispatchEvent(new window.Event('error'));
+    rejectStart();
+    await flushEvents();
+    assert.equal(probe.count(), 1, 'A media error and play() rejection share the same probe');
+    probe.resolve(reachable);
+    assert.equal(await started, !reachable);
+    assert.equal(failures, reachable ? 1 : 0, 'Count the overlapping errors once when reachable');
+    assert.equal(seen.play, reachable ? 1 : 2, 'Offline recovery starts the local copy once');
+  } finally {
+    dom.window.close();
+  }
 }
 
 // EQ on, server gone: play() itself is rejected before any media error. That
@@ -303,6 +440,32 @@ const src = dom => dom.window.eval('audio.src');
   await dom.window.playTrack({ id: 7, title: 'T', artist_name: 'A' }, [{ id: 7 }, { id: 8 }, { id: 9 }], 0);
   assert.deepEqual(offline.calls.warm.at(-1), [7, 8]);
   dom.window.close();
+}
+
+// An offline collection plays and advances locally even with EQ enabled.
+// If an entry loses its local audio, it never falls through to a server URL.
+{
+  const offline = fakeOffline({ stored: [7, 8, 9], warm: { 7: 'blob:local/7', 8: 'blob:local/8' } });
+  offline.loadResult = '';
+  offline.load = async () => '';
+  const { dom, seen } = await boot({ offline });
+  const window = dom.window;
+  try {
+    window.eval("state.dspProfile = '3'; authState.apiKey = 'saved-key'");
+    const tracks = [offlineTrack, { ...offlineTrack, id: 8 }, { ...offlineTrack, id: 9 }];
+    await window.playTrack(tracks[0], tracks, 0, { localOnly: true });
+    assert.equal(src(dom), 'blob:local/7');
+    window.playNext();
+    await waitFor(() => src(dom) === 'blob:local/8');
+    window.playNext();
+    await waitFor(() => !src(dom));
+    assert.equal(seen.streamTicket, 0);
+    assert.equal(seen.play, 2);
+    assert.equal(window.eval('state.playing'), false);
+    assert.equal(window.eval('state.dspProfile'), '3');
+  } finally {
+    dom.window.close();
+  }
 }
 
 // Without the offline module (unsupported browser) nothing changes.

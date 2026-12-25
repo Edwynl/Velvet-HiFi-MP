@@ -1,0 +1,3 @@
+Velvet Remote Bridge 0.1.15
+Acceptance beta checked against isolated main f247682 with a simulated renderer.
+Standalone Windows, Python 3.10+, no third-party Python dependencies.
