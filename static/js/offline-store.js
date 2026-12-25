@@ -49,9 +49,11 @@ function createOfflineManager({
   let releaseOnUnpin = null;
 
   const snapshot = () => current && { playlistId: current.playlistId, done: current.done, total: current.total };
-  const emit = () => {
+  // A track ID identifies a change to one cached file. Without an ID,
+  // listeners refresh metadata and availability from the store index.
+  const emit = (trackId = null) => {
     const job = snapshot();
-    listeners.forEach(listener => { try { listener(job); } catch (error) { console.warn('[VELVET] offline listener', error); } });
+    listeners.forEach(listener => { try { listener(job, trackId); } catch (error) { console.warn('[VELVET] offline listener', error); } });
   };
   const isQuotaError = error => error?.name === 'QuotaExceededError';
 
@@ -181,7 +183,7 @@ function createOfflineManager({
           || chunks.some((chunk, index) => chunk.index !== index || !chunk.blob?.size)
           || chunks.reduce((total, chunk) => total + chunk.blob.size, 0) !== record.size) {
         forget(id);
-        emit();
+        emit(id);
         if (record && !record.damaged) {
           await store.markDamaged(record).catch(() => {});
         }
@@ -291,7 +293,7 @@ function createOfflineManager({
           stored.set(id, record);
           result.downloaded++;
           job.done += occurrences.get(id);
-          emit();
+          emit(id);
         }
         return result;
       }).finally(() => {

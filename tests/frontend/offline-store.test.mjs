@@ -337,6 +337,22 @@ for (const corruption of ['missing', 'misnumbered', 'short']) {
   assert.deepEqual(heard, [true]);
 }
 
+// Downloads and damaged copies identify the affected track to progress listeners.
+// Collection changes still ask the listener to refresh the index.
+{
+  const { store, manager } = setup();
+  await manager.init();
+  const changes = [];
+  manager.onChange((job, id) => changes.push([job?.done ?? null, id]));
+  await manager.download(playlist(1, [11, 22, 11]));
+  assert.deepEqual(changes, [[0, null], [2, 11], [3, 22], [null, null]]);
+  store.chunks.delete('11:0');
+  await manager.load(11);
+  assert.deepEqual(changes.at(-1), [null, 11]);
+  await manager.remove(1);
+  assert.deepEqual(changes.at(-1), [null, null]);
+}
+
 // The URL of the track that is playing is never revoked from under <audio>:
 // not by removal, not by warm() eviction. It goes once another track plays.
 {

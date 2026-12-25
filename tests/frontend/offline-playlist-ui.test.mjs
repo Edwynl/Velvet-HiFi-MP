@@ -57,7 +57,7 @@ function fakeOffline({ stored = [] } = {}) {
     job: () => fake.currentJob || null,
     pause() { fake.paused++; },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
-    emit(job) { fake.currentJob = job; listeners.forEach(fn => fn(job)); },
+    emit(job, id) { fake.currentJob = job; listeners.forEach(fn => fn(job, id)); },
     listenerCount: () => listeners.size,
     async download(playlist) {
       fake.downloads.push(playlist);
@@ -133,6 +133,53 @@ const waitUntil = async (predicate, ms = 2000) => { const end = Date.now() + ms;
   offline.emit(null);
   assert.ok(view.querySelectorAll('.track-item')[1].classList.contains('is-offline'), 'Markers follow progress');
   assert.equal(button(view).textContent.trim(), 'Saved');
+}
+
+// A progress event from another collection updates all rows of a shared ID.
+// Repeated events, missing chunks and structural changes keep labels in sync.
+{
+  const offline = fakeOffline();
+  const playlist = { id: 1, name: 'Repeated', tracks: [{ id: 11 }, { id: 22 }, { id: 11 }] };
+  offline.manifests.set(1, { id: 1, trackIds: [11, 22, 11] });
+  const { window, view } = setup({ offline, apiImpl: async () => playlist });
+  await window.renderPlaylist(view, { id: 1 });
+  const rows = [...view.querySelectorAll('.track-item')];
+  const markers = () => rows.map(row => row.classList.contains('is-offline'));
+  let rowQueries = 0;
+  let statusReads = 0;
+  const selectRows = view.querySelectorAll.bind(view);
+  const readStatus = offline.status;
+  view.querySelectorAll = selector => { rowQueries++; return selectRows(selector); };
+  offline.status = collection => { statusReads++; return readStatus(collection); };
+
+  const albumJob = { playlistId: 'album:7', done: 1, total: 2 };
+  offline.stored.add(11);
+  offline.emit(albumJob, 11);
+  assert.deepEqual(markers(), [true, false, true]);
+  assert.equal(button(view).textContent.trim(), '+1');
+  offline.emit(albumJob, 11);
+  offline.stored.add(99);
+  offline.emit(albumJob, 99);
+  assert.equal(button(view).textContent.trim(), '+1', 'Duplicate and unrelated events leave the count alone');
+
+  offline.stored.delete(11);
+  offline.emit(albumJob, 11);
+  assert.deepEqual(markers(), [false, false, false]);
+  assert.equal(button(view).textContent.trim(), 'Download');
+  assert.equal(rowQueries, 0, 'Track events use the rendered row index');
+  assert.equal(statusReads, 0, 'Track events update the count without a collection scan');
+
+  offline.stored.add(22);
+  offline.emit(null);
+  assert.deepEqual(markers(), [false, true, false]);
+  assert.equal(button(view).textContent.trim(), '+2');
+  assert.equal(rowQueries, 1);
+  assert.equal(statusReads, 1);
+  offline.stored.add(11);
+  offline.emit(null, 11);
+  assert.deepEqual(markers(), [true, true, true]);
+  assert.equal(button(view).textContent.trim(), 'Saved');
+  assert.equal(statusReads, 1, 'Incremental updates continue after rebuilding the index');
 }
 
 // Fully downloaded: the button removes the offline copy after confirmation.

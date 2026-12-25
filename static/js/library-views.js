@@ -2405,17 +2405,57 @@ function attachOfflineControls({ vc, button, label = button, collection, rowSele
   if (!offline || !button) return () => {};
   const key = collection.id;
   const ownJob = job => (job && job.playlistId === key ? job : null);
-  const sync = (job = ownJob(offline.job())) => {
-    const status = offline.status(collection);
-    label.textContent = labelFor(status, job);
-    button.disabled = !status.total && !status.saved;
-    vc.querySelectorAll(rowSelector).forEach(row => {
-      row.classList.toggle('is-offline', offline.has(row.dataset.trackId));
-    });
+  const trackCounts = new Map();
+  collection.tracks.forEach(track => {
+    const id = Number(track.id);
+    trackCounts.set(id, (trackCounts.get(id) || 0) + 1);
+  });
+  const available = new Set();
+  const rowsByTrack = new Map();
+  let status;
+
+  const updateLabel = job => {
+    const text = labelFor(status, job);
+    if (label.textContent !== text) label.textContent = text;
+    const disabled = !status.total && !status.saved;
+    if (button.disabled !== disabled) button.disabled = disabled;
   };
-  const unsubscribe = offline.onChange(job => {
+
+  // Rebuild after the rows are rendered or the storage index changes.
+  const sync = (job = ownJob(offline.job())) => {
+    status = offline.status(collection);
+    available.clear();
+    for (const id of trackCounts.keys()) {
+      if (offline.has(id)) available.add(id);
+    }
+    rowsByTrack.clear();
+    vc.querySelectorAll(rowSelector).forEach(row => {
+      const id = Number(row.dataset.trackId);
+      if (!rowsByTrack.has(id)) rowsByTrack.set(id, []);
+      rowsByTrack.get(id).push(row);
+      row.classList.toggle('is-offline', available.has(id));
+    });
+    updateLabel(job);
+  };
+
+  const unsubscribe = offline.onChange((job, trackId) => {
     if (!button.isConnected) { unsubscribe(); return; }
-    sync(ownJob(job));
+    if (trackId == null) {
+      sync(ownJob(job));
+      return;
+    }
+    const count = trackCounts.get(trackId);
+    if (count) {
+      const hasTrack = offline.has(trackId);
+      if (hasTrack !== available.has(trackId)) {
+        if (hasTrack) available.add(trackId);
+        else available.delete(trackId);
+        status.downloaded += hasTrack ? count : -count;
+        status.missing = status.total - status.downloaded;
+        rowsByTrack.get(trackId)?.forEach(row => row.classList.toggle('is-offline', hasTrack));
+      }
+    }
+    updateLabel(ownJob(job));
   });
   const removeCopy = async () => {
     try {
@@ -2602,10 +2642,10 @@ async function renderPlaylist(vc, { id }) {
     }
   });
 
-  const syncOffline = attachOfflinePlaylistControls(vc, playlist);
   const list = UI['playlist-tracks-list'];
   if (!playlist.tracks.length) {
     list.innerHTML = `<div style="padding:24px 32px;color:var(--muted);font-size:13px">This playlist is empty. Swipe a track left in Albums, Tracks or Search to add it.</div>`;
+    attachOfflinePlaylistControls(vc, playlist);
     return;
   }
 
@@ -2640,7 +2680,7 @@ async function renderPlaylist(vc, { id }) {
     fragment.appendChild(swipe);
   });
   list.appendChild(fragment);
-  syncOffline();
+  attachOfflinePlaylistControls(vc, playlist);
   if (!live) offline.warm?.(playlist.tracks.filter(track => offline.has(track.id)).slice(0, 2).map(track => track.id)).catch(() => {});
 }
 
