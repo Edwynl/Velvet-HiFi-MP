@@ -1,5 +1,13 @@
 # Velvet Remote Bridge — Validation
 
+## Remote Bridge CI
+
+The [Windows workflow](../.github/workflows/remote-bridge.yml) runs the Python Bridge suite and Node queue tests. Separate integration jobs use an isolated parent and simulated renderer to check stereo original-file delivery and six-channel fallback. The six-channel case expects the current main server to provide a browser downmix and the Bridge to refuse the cast before changing the renderer URI.
+
+The workflow runs for pull requests to main and branch pushes that change Bridge files, root Python modules, server dependencies, the parent page or the workflow itself. Pull requests use the merge checkout so the Bridge and any server changes are tested together. [GitHub pull request checkout behavior](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request)
+
+Local validation on the integrated main baseline passed 119 Python tests, 44 Node tests, 22 stereo integration checks and 9 six-channel integration checks. The workflow was also parsed locally to verify both test cases, trigger filters and read-only permissions.
+
 ## 0.1.14 — mobile resume / cast diagnostics
 
 See REVIEW_0.1.14.md for scoped results and physical-validation limits.
