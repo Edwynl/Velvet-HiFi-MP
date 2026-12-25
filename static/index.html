@@ -1349,6 +1349,31 @@ html, body {
 .progress-time.left  { left: 0; }
 .progress-time.right { right: 0; }
 .progress-row:hover .progress-time { opacity: 1; }
+.progress-row.is-scrubbing .progress-time { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .progress-time { opacity: 1; }
+  .progress-bar .progress-fill::after { transform: translateY(-50%) scale(1); }
+}
+#progress-row, #mobile-progress-row {
+  touch-action: none;
+  -webkit-user-select: none;
+}
+.progress-preview {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%);
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: var(--s3);
+  color: var(--text);
+  font: 11px 'DM Mono', monospace;
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+}
+.mobile-player-progress-container { position: relative; }
+.progress-row.is-scrubbing .progress-fill,
+.mobile-player-progress-container.is-scrubbing .mobile-progress-fill { transition: none; }
 
 .progress-bar {
   position: relative;
@@ -1987,6 +2012,16 @@ input[type=range]::-webkit-slider-thumb:hover { background: var(--gold); }
 
 .playlist-toolbar-actions { margin-left: auto; display: flex; gap: 8px; }
 .playlist-toolbar .btn { width: 84px; min-height: 34px; padding: 8px 12px; justify-content: center; flex-shrink: 0; }
+/* 76px keeps Back + Download + Rename + Delete on one row at 430px. */
+.playlist-toolbar #offline-playlist-btn { width: 76px; padding-inline: 4px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Downloaded track: a dot beside the number, absolutely placed so rows keep their size. */
+.track-item.is-offline .track-num { position: relative; }
+.track-item.is-offline .track-num::after {
+  content: ''; position: absolute; left: 2px; top: 50%; width: 4px; height: 4px;
+  margin-top: -2px; border-radius: 50%; background: var(--gold); pointer-events: none;
+}
+/* The playing indicator fills the number cell; the dot would sit on it. */
+.track-item.is-offline.playing .track-num::after { display: none; }
 .track-swipe-row { position: relative; overflow: hidden; border-radius: var(--radius); }
 .track-swipe-row .track-item {
   position: relative; z-index: 1; background-color: var(--bg);
@@ -7660,6 +7695,7 @@ input[type=range]::-webkit-slider-thumb:hover { background: var(--gold); }
 <script src="/static/js/library-cards.js"></script>
 <script src="/static/js/dsp-controls.js"></script>
 <script src="/static/js/vu-meter-engine.js"></script>
+<script src="/static/js/offline-store.js"></script>
 <script>
 // Load expensive Settings/Remote logic only when the user opens that screen.
 // Keep login/auth and core DSP modules in the initial shell; they are shared.
@@ -8415,8 +8451,18 @@ let authState = {
 // Admin sessions use an HttpOnly cookie; never retain the administrator password.
 let adminDialogActive = false;
 let adminUnlockPromise = null;
+// 打开的管理员验证弹窗属于提出它的那个视图。离开该视图时必须把它一并关闭：
+// 它的遮罩覆盖整个窗口，会吞掉所有指向下层应用的点击。
+let adminDialogDismiss = null;
+let adminDialogOwner = null;
+function dismissAdminDialog() {
+  if (adminDialogDismiss) adminDialogDismiss();
+}
 async function ensureAdminSession() {
   if (adminUnlockPromise) return adminUnlockPromise;
+  // 弹窗属于需要管理员会话的那个视图。在第一个 await 之前捕获，
+  // 因为状态请求还在途中时可能发生导航。
+  const owner = { view: state.view, params: { ...(state.viewParams || {}) } };
   adminUnlockPromise = (async () => {
     try {
       const statusResponse = await fetch('/api/security/status', { cache: 'no-store' });
@@ -8426,7 +8472,7 @@ async function ensureAdminSession() {
       const approved = await showAdminVerification(password => fetch('/api/security/admin-login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password }), credentials: 'same-origin',
-      }));
+      }), false, owner);
       return !!approved?.ok;
     } catch { showToast('Unable to verify administrator access. Try again.'); return false; }
   })();
@@ -8453,7 +8499,7 @@ async function managementFetch(url, opts = {}, timeoutMs = 30000) {
   return response;
 }
 
-function showAdminVerification(submit, setupRequired = false) {
+function showAdminVerification(submit, setupRequired = false, owner = null) {
   if (adminDialogActive) return Promise.resolve(null);
   adminDialogActive = true;
   const previousFocus = document.activeElement;
@@ -8480,16 +8526,33 @@ function showAdminVerification(submit, setupRequired = false) {
     const button = dialog.querySelector('#admin-verification-submit');
     const cancel = dialog.querySelector('#admin-verification-cancel');
     const error = dialog.querySelector('[role="alert"]');
-    const close = result => {
+    const close = (result, { restoreFocus = true } = {}) => {
       if (field) field.value = '';
       dialog.remove();
       adminDialogActive = false;
-      if (previousFocus?.isConnected) previousFocus.focus();
+      if (adminDialogDismiss === dismiss) {
+        adminDialogDismiss = null;
+        adminDialogOwner = null;
+      }
+      document.removeEventListener('keydown', onDocumentKeydown, true);
+      if (restoreFocus && previousFocus?.isConnected) previousFocus.focus();
       resolve(result);
     };
+    // 因为视图改变而关闭弹窗时，不能把焦点拉回正在被替换的视图里。
+    const dismiss = () => { if (!busy) close(null, { restoreFocus: false }); };
+    adminDialogDismiss = dismiss;
+    adminDialogOwner = owner || { view: state.view, params: { ...(state.viewParams || {}) } };
+    // Escape 绑在 document 上而不是弹窗本身：浏览器后退之后焦点可能落在
+    // 弹窗之外，绑在弹窗上的监听就再也收不到按键了。
+    const onDocumentKeydown = event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      dismiss();
+    };
+    document.addEventListener('keydown', onDocumentKeydown, true);
     cancel.onclick = () => { if (!busy) close(null); };
     dialog.addEventListener('keydown', event => {
-      if (event.key === 'Escape') { event.preventDefault(); if (!busy) close(null); }
       if (event.key === 'Tab') {
         const controls = [...dialog.querySelectorAll('input,button')].filter(item => !item.disabled);
         if (event.shiftKey && document.activeElement === controls[0]) {
@@ -9542,17 +9605,101 @@ document.addEventListener('visibilitychange', () => {
 // so that HTML5 Audio continues on mobile lock screen. VU overlay calls initAudioAnalyser
 // when the user opens it. See "AudioContext / VU Meter Notes" above.
 
+// Offline downloads (static/js/offline-store.js). A downloaded track plays from
+// its blob: URL unless server-side EQ or upsampling is on; then it streams, and
+// the local copy is only the fallback for when the server cannot be reached.
+let browserForceLocal = false;
+let offlineCopyToastTrackId = null;
+window.addEventListener('online', () => { browserForceLocal = false; });
+
+// EQ, upsampling and ReplayGain are all applied by the server.
+function browserHasServerProcessing() {
+  return !!state.dspProfile || (state.upsample || 'none') !== 'none' || (state.replaygain || 'off') !== 'off';
+}
+
+function browserPrefersLocal() {
+  return browserForceLocal || !browserHasServerProcessing();
+}
+
+// The fallback lasts until the server answers again. Tailscale dropping
+// leaves navigator.onLine true, so the 'online' event alone never ends it.
+function recheckServerAfterOfflineFallback() {
+  if (!browserForceLocal) return;
+  probeServerReachable().then(reachable => { if (reachable) browserForceLocal = false; });
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') recheckServerAfterOfflineFallback();
+});
+
+function localPlaybackUrl(trackId) {
+  const offline = window.VelvetOffline;
+  if (!offline?.has(trackId) || !browserPrefersLocal()) return '';
+  return offline.urlFor(trackId);
+}
+
+function probeServerReachable(timeoutMs = 3000) {
+  if (navigator.onLine === false) return Promise.resolve(false);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch('/api/security/status', { cache: 'no-store', signal: controller.signal })
+    .then(response => response.ok, () => false)
+    .finally(() => clearTimeout(timer));
+}
+
+// A streamed track with a local copy failed (play() rejected or a media
+// error). Resolves { outcome, played }: 'local' after switching to the copy
+// because the server is unreachable (played: that playback's result),
+// 'reachable' when the stream itself is the problem, or 'stale' when another
+// track took over. Both failure paths share one probe and one local restart.
+let offlineFallbackProbe = null;
+let offlineFallbackPlayback = null;
+function fallBackToOfflineCopy(track, resumeTime) {
+  if (!offlineFallbackProbe) {
+    offlineFallbackProbe = probeServerReachable().finally(() => { offlineFallbackProbe = null; });
+  }
+  return offlineFallbackProbe.then(reachable => {
+    if (state.currentTrack && state.currentTrack.id !== track.id) return { outcome: 'stale', played: null };
+    if (reachable) return { outcome: 'reachable', played: null };
+    if (!browserForceLocal) {
+      browserForceLocal = true;
+      offlineFallbackPlayback = startBrowserPlayback(track, { resumeTime }).catch(() => false);
+    }
+    return { outcome: 'local', played: offlineFallbackPlayback };
+  });
+}
+
+function canFallBackToOfflineCopy(track) {
+  return !!track && !browserForceLocal && !!window.VelvetOffline?.has(track.id) &&
+    !String(audio.src).startsWith('blob:');
+}
+
 async function startBrowserPlayback(track, { resumeTime = null, token = null } = {}) {
   const playbackToken = token ?? ++browserPlaybackToken;
+  // Warm local copies (see playTrack) keep play() synchronous within the tap.
+  const wantsLocal = !!window.VelvetOffline?.has(track.id) && browserPrefersLocal();
+  let localUrl = wantsLocal ? localPlaybackUrl(track.id) : '';
+  const localWasAwaited = wantsLocal && !localUrl;
+  if (localWasAwaited) localUrl = await window.VelvetOffline.load(track.id).catch(() => '');
   // Synchronous whenever a credential response delivered a ticket. Awaiting
   // is a last resort (ticket expired while the page slept); if the browser
   // then refuses play() for lack of a fresh gesture, ask for one more tap.
-  let ticket = authState.apiKey ? currentStreamTicket() : '';
-  const ticketWasAwaited = !!authState.apiKey && !ticket;
-  if (ticketWasAwaited) ticket = await refreshStreamTicket();
-  const streamOffset = Number.isFinite(resumeTime) && resumeTime > 0 && browserStreamNeedsOffset(track) ? resumeTime : 0;
-  const targetUrl = streamUrl(track.id, undefined, ticket) + (streamOffset ? `&start=${encodeURIComponent(streamOffset)}` : '');
+  let ticket = '';
+  let ticketWasAwaited = false;
+  if (!localUrl) {
+    ticket = authState.apiKey ? currentStreamTicket() : '';
+    ticketWasAwaited = !!authState.apiKey && !ticket;
+    if (ticketWasAwaited) ticket = await refreshStreamTicket();
+  }
+  const streamOffset = !localUrl && Number.isFinite(resumeTime) && resumeTime > 0 && browserStreamNeedsOffset(track) ? resumeTime : 0;
+  const targetUrl = localUrl ||
+    streamUrl(track.id, undefined, ticket) + (streamOffset ? `&start=${encodeURIComponent(streamOffset)}` : '');
   if (playbackToken !== browserPlaybackToken) return false;
+  // The URL <audio> is about to use must outlive removals and warm() eviction.
+  window.VelvetOffline?.pin?.(localUrl ? track.id : null);
+  if (localUrl && browserHasServerProcessing() && offlineCopyToastTrackId !== track.id) {
+    offlineCopyToastTrackId = track.id;
+    showToast('Offline copy, EQ off');
+  }
   clearDspStartupHealthCheck();
 
   cancelBrowserPlaybackRecovery();
@@ -9597,11 +9744,21 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
     await audio.play();
     // Keep VU audio in sync with the new playback state / src
     syncVUAudioToPlayback();
-    scheduleDspStartupHealthCheck(playbackToken);
+    if (!localUrl) scheduleDspStartupHealthCheck(playbackToken);
   } catch (error) {
     if (playbackToken !== browserPlaybackToken) return false;
     reportBrowserAudio('play-rejected', error);
-    if (state.dspProfile) {
+    // An unreachable server is not an EQ codec problem: try the local copy
+    // before the EQ fallback below changes the container or turns EQ off.
+    if (canFallBackToOfflineCopy(track) && error?.name !== 'NotAllowedError') {
+      const { outcome, played } = await fallBackToOfflineCopy(track, resumeTime);
+      // Report the local playback's result: callers must not announce a
+      // failure while the copy is playing.
+      if (outcome === 'local') return (await played) === true;
+      if (outcome === 'stale') return false;
+    }
+    if (playbackToken !== browserPlaybackToken) return false;
+    if (state.dspProfile && !localUrl) {
       const errorMessage = String(error?.message || '').toLowerCase();
       const likelyUnsupported =
         errorMessage.includes('not supported') ||
@@ -9617,6 +9774,10 @@ async function startBrowserPlayback(track, { resumeTime = null, token = null } =
     console.warn('[VELVET] Browser playback failed:', error?.message || error);
     if (ticketWasAwaited && error?.name === 'NotAllowedError') {
       showToast('Secure stream ready. Tap play again.');
+    } else if (localUrl && error?.name === 'NotAllowedError') {
+      // After an IndexedDB read, or a fallback started by a probe rather
+      // than a tap, iOS may want a fresh gesture.
+      showToast('Offline copy ready. Tap play again.');
     }
     state.playing = false;
     updatePlayBtnUI();
@@ -9643,6 +9804,11 @@ async function playTrack(track, queue, idx, { resume = false } = {}) {
   }
   state.queue    = queue || state.queue;
   state.queueIdx = idx   !== undefined ? idx : state.queueIdx;
+  // Prepare blob: URLs for this track and the next so neither a tap nor the
+  // lock-screen advance has to wait on IndexedDB before play().
+  const upNext = state.queue?.[state.queueIdx + 1];
+  window.VelvetOffline?.warm(upNext ? [track.id, upNext.id] : [track.id]).catch(() => {});
+  recheckServerAfterOfflineFallback(); // Applies from the next track on.
 
   // Only update player UI if this is a different track from what's currently playing.
   // This avoids expensive DOM updates (especially cover art reload) when resuming the
@@ -10151,6 +10317,7 @@ function flushTimeupdate() {
 
   if (isCastZone() || isNativeZone()) return;
   noteBrowserPlaybackProgress();
+  if (activeProgressScrub) return;
   const audioDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 0;
   const trackDuration = Number.isFinite(Number(state.currentTrack?.duration)) && Number(state.currentTrack.duration) > 0
     ? Number(state.currentTrack.duration)
@@ -10254,13 +10421,27 @@ audio.addEventListener('pause', () => {
 audio.addEventListener('error', () => {
   reportBrowserAudio('media-error');
   const errCode = Number(audio.error?.code || 0);
-  if (errCode === 4 && state.dspProfile) {
+  const track = state.currentTrack;
+  // A downloaded track streaming with EQ: if the server is gone (Tailscale
+  // dropped, no signal), play the local copy instead of retrying the stream.
+  if (isBrowserZone() && canFallBackToOfflineCopy(track)) {
+    fallBackToOfflineCopy(track, browserPlaybackPosition()).then(outcome => {
+      if (outcome === 'reachable') handleBrowserAudioError(errCode);
+    });
+    return;
+  }
+  handleBrowserAudioError(errCode);
+});
+
+function handleBrowserAudioError(errCode) {
+  // A local copy plays without EQ, so its errors say nothing about the preset.
+  if (errCode === 4 && state.dspProfile && !String(audio.src).startsWith('blob:')) {
     const failures = noteDspError(state.dspProfile);
     if (failures >= 2 && attemptDspAutoFallback('media-src-not-supported')) return;
   }
   if (!canRecoverBrowserPlayback()) return;
   scheduleBrowserPlaybackRecovery('error', { delayMs: browserPlaybackRecoveryConfig.pauseDelayMs });
-});
+}
 
 audio.addEventListener('ended', async () => {
   if (isCastZone() || isNativeZone()) return; // Handle outside browser output
@@ -10772,11 +10953,14 @@ UI['vu-calibration'].addEventListener('change', event => {
 });
 syncVUControls();
 
-// Handle progress scrub on both desktop and mobile bars
+// Preview locally, then commit once on release. Touch Events also cover native
+// Android browsers that expose PointerEvent but do not deliver a full sequence.
+let activeProgressScrub = null;
 function seekFromClientX(clientX, trackEl, preview = false) {
   if (isCastZone() || isNativeZone()) return;
   if (browserPlaybackDuration() <= 0) return;
   const rect = trackEl.getBoundingClientRect();
+  if (!Number.isFinite(clientX) || rect.width <= 0) return;
   const pct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
   if (preview) {
     for (const id of ['progress-fill', 'mobile-progress-fill']) {
@@ -10788,42 +10972,106 @@ function seekFromClientX(clientX, trackEl, preview = false) {
   seekBrowserPlayback(browserPlaybackDuration() * pct);
 }
 function bindProgressScrub(containerEl) {
-  let isSeeking = false;
-  let pointerSeekAt = -Infinity;
-
   const track = containerEl.querySelector('.progress-track') || containerEl.querySelector('.mobile-progress-track');
-  const stopSeek = (e) => {
-    if (isSeeking && e?.type === 'pointerup') {
-      if (browserStreamNeedsOffset(state.currentTrack)) seekFromClientX(e.clientX, track);
-      pointerSeekAt = performance.now();
-    }
-    isSeeking = false;
-    if (e && typeof e.pointerId === 'number' && containerEl.hasPointerCapture?.(e.pointerId)) {
-      containerEl.releasePointerCapture(e.pointerId);
-    }
+  if (!track) return;
+  let gesture = null;
+  let lastGestureAt = -Infinity;
+  const preview = document.createElement('output');
+  preview.className = 'progress-preview';
+  preview.hidden = true;
+  containerEl.appendChild(preview);
+  const showPreview = clientX => {
+    const rect = track.getBoundingClientRect();
+    if (!Number.isFinite(clientX) || rect.width <= 0 || browserPlaybackDuration() <= 0
+        || isCastZone() || isNativeZone()) return;
+    const pct = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    preview.textContent = fmt(browserPlaybackDuration() * pct);
+    preview.style.left = Math.min(96, Math.max(4, pct * 100)) + '%';
+    preview.hidden = false;
+  };
+  const begin = (kind, id, clientX) => {
+    if (isCastZone() || isNativeZone() || browserPlaybackDuration() <= 0) return;
+    if (activeProgressScrub && activeProgressScrub !== containerEl) return;
+    gesture = { kind, id, trackId: state.currentTrack?.id };
+    activeProgressScrub = containerEl;
+    containerEl.classList.add('is-scrubbing');
+    seekFromClientX(clientX, track, true);
+    showPreview(clientX);
+  };
+  const finish = (clientX, commit) => {
+    if (!gesture) return;
+    const ended = gesture;
+    gesture = null;
+    activeProgressScrub = null;
+    lastGestureAt = performance.now();
+    containerEl.classList.remove('is-scrubbing');
+    preview.hidden = true;
+    if (commit && ended.trackId === state.currentTrack?.id) seekFromClientX(clientX, track);
+    // A cancelled drag restores the actual playback position, without seeking.
+    _timeupdatePending = true;
+    flushTimeupdate();
+    try {
+      if (ended.kind === 'pointer' && containerEl.hasPointerCapture?.(ended.id)) {
+        containerEl.releasePointerCapture(ended.id);
+      }
+    } catch { /* Some embedded browsers expose capture without implementing it. */ }
   };
   containerEl.addEventListener('click', e => {
-    if (!track) return;
-    if (performance.now() - pointerSeekAt < 500) return;
+    if (gesture) { finish(e.clientX, true); return; }
+    if (performance.now() - lastGestureAt < 800) return;
     seekFromClientX(e.clientX, track);
   });
   containerEl.addEventListener('pointerdown', e => {
-    if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (!track) return;
-    isSeeking = true;
-    containerEl.setPointerCapture?.(e.pointerId);
-    seekFromClientX(e.clientX, track, browserStreamNeedsOffset(state.currentTrack));
+    if (e.isPrimary === false || (e.pointerType === 'mouse' && e.button !== 0) || gesture) return;
+    begin('pointer', e.pointerId, e.clientX);
+    if (!gesture) return;
+    try { containerEl.setPointerCapture?.(e.pointerId); } catch { /* Document listeners handle release. */ }
+    // Allow touchstart to take over on browsers delivering both event families.
+    if (e.pointerType !== 'touch') e.preventDefault();
+  });
+  document.addEventListener('pointermove', e => {
+    if (gesture?.kind !== 'pointer' || gesture.id !== e.pointerId) return;
+    seekFromClientX(e.clientX, track, true);
+    showPreview(e.clientX);
     e.preventDefault();
   });
-  containerEl.addEventListener('pointermove', e => {
-    if (!isSeeking) return;
-    if (!track) return;
-    seekFromClientX(e.clientX, track, browserStreamNeedsOffset(state.currentTrack));
-    e.preventDefault();
+  document.addEventListener('pointerup', e => {
+    if (gesture?.kind === 'pointer' && gesture.id === e.pointerId) finish(e.clientX, true);
   });
-  containerEl.addEventListener('pointerup', stopSeek);
-  containerEl.addEventListener('pointercancel', stopSeek);
-  containerEl.addEventListener('lostpointercapture', () => { isSeeking = false; });
+  document.addEventListener('pointercancel', e => {
+    if (gesture?.kind === 'pointer' && gesture.id === e.pointerId) finish(e.clientX, false);
+  });
+  containerEl.addEventListener('lostpointercapture', e => {
+    if (gesture?.kind === 'pointer' && gesture.id === e.pointerId) finish(e.clientX, false);
+  });
+  containerEl.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1 || gesture?.kind === 'touch') return;
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    begin('touch', touch.identifier, touch.clientX);
+    if (gesture) e.preventDefault();
+  }, { passive: false });
+  // Touch events stay targeted at the element where contact began, even when
+  // the finger leaves it. Keep the non-passive listener off the page scroller.
+  containerEl.addEventListener('touchmove', e => {
+    if (gesture?.kind !== 'touch') return;
+    const touch = Array.from(e.changedTouches).find(t => t.identifier === gesture.id);
+    if (!touch) return;
+    seekFromClientX(touch.clientX, track, true);
+    showPreview(touch.clientX);
+    e.preventDefault();
+  }, { passive: false });
+  const endTouch = e => {
+    if (gesture?.kind !== 'touch') return;
+    const touch = Array.from(e.changedTouches).find(t => t.identifier === gesture.id);
+    if (touch) finish(touch.clientX, e.type === 'touchend');
+  };
+  containerEl.addEventListener('touchend', endTouch);
+  containerEl.addEventListener('touchcancel', endTouch);
+  window.addEventListener('blur', () => finish(0, false));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) finish(0, false); });
+  containerEl.addEventListener('pointermove', e => { if (!gesture && e.pointerType === 'mouse') showPreview(e.clientX); });
+  containerEl.addEventListener('pointerleave', () => { if (!gesture) preview.hidden = true; });
 }
 
 bindProgressScrub(UI['progress-row']);
@@ -11139,6 +11387,14 @@ const _maxCacheSize = 5;  // Keep last 5 pages in memory
 
 async function navigate(view, params = {}, push = true) {
   log(`[VELVET] Navigating to: ${view}`, params);
+  // 打开的管理员弹窗属于提出它的那个视图。离开该视图时一并关闭弹窗，
+  // 它的全屏遮罩就不会留在应用上面吞掉每一次点击。
+  const owner = adminDialogOwner;
+  if (adminDialogDismiss && owner
+      && sameRoute(owner.view, owner.params, state.view, state.viewParams || {})
+      && !sameRoute(view, params, owner.view, owner.params)) {
+    dismissAdminDialog();
+  }
   const prevView = state.view;
   const prevParams = state.viewParams;
 
@@ -11356,11 +11612,14 @@ function _beginViewHandoff(vc) {
     if (!records.some(record => record.removedNodes.length)) return;
     flip();
   });
-  const flip = () => {
+  const flip = ({ keepScroll = false } = {}) => {
     if (swapped) return;
     swapped = true;
     observer.disconnect();
     vc.className = targetClass;
+    // Reset at the DOM swap. Optional slow requests must not reset a page the
+    // user has already started scrolling, or a newer page after navigation.
+    if (!keepScroll) scrollToTop();
   };
   observer.observe(vc, { childList: true });
   // With nothing on screen there is no layout to protect: switch straight away.
@@ -11368,7 +11627,7 @@ function _beginViewHandoff(vc) {
   return {
     finish({ keepScroll = false } = {}) {
       observer.disconnect();
-      flip();
+      flip({ keepScroll });
       const handoff = _pendingViewHandoff;
       _pendingViewHandoff = null;
       if (handoff) {
@@ -11387,15 +11646,19 @@ function _beginViewHandoff(vc) {
           });
         }
       }
-      if (!keepScroll) scrollToTop();
     },
   };
 }
 
 async function render({ restore = false } = {}) {
   log('[VELVET] render() started');
-  if (['settings', 'remote'].includes(state.view) && !await ensureAdminSession()) {
-    await navigate('home', {}, false);
+  const gatedView = state.view;
+  if (['settings', 'remote'].includes(gatedView) && !await ensureAdminSession()) {
+    // 弹窗被取消，或者弹窗打开期间视图已经改变。只有第一种情况仍然属于
+    // 本次渲染；再导航一次会覆盖掉用户刚切换到的视图。
+    if (state.view === gatedView) {
+      await navigate('home', {}, false);
+    }
     return;
   }
   const vc = UI['view-container'];
@@ -11450,6 +11713,9 @@ async function render({ restore = false } = {}) {
     return;
   }
 
+  // 本次渲染对应的视图。请求还在途中时发生的导航会接管容器，
+  // 上一个视图迟到的失败不能画到用户正在看的视图上。
+  const renderingView = state.view;
   try {
     log('[VELVET] Rendering view:', state.view);
     switch (state.view) {
@@ -11480,6 +11746,9 @@ async function render({ restore = false } = {}) {
     log('[VELVET] Render complete:', state.view);
   } catch (e) {
     console.error('[VELVET] render error:', state.view, e);
+    // 已经有更新的导航接管了容器；在这里绘制失败页会替换掉用户
+    // 真正正在看的视图。
+    if (state.view !== renderingView) return;
     vc.innerHTML = `<div class="empty-state">
       <div class="empty-state-icon">⚠</div>
       <div class="empty-state-title">Could not load page</div>
@@ -12199,6 +12468,11 @@ loadStats();
 loadDspProfiles();
 
 window.addEventListener('DOMContentLoaded', async () => {
+  // Offline downloads use the same short-lived stream ticket as <audio>.
+  window.VelvetOffline?.configure?.({
+    getTicket: async () => (authState.apiKey ? currentStreamTicket() || await refreshStreamTicket() : ''),
+  });
+  window.VelvetOffline?.init().catch(error => console.warn('[VELVET] Offline index unavailable:', error));
   // Refresh the cover-only HttpOnly cookie for clients with a saved API key.
   // Startup session refresh: also delivers the stream ticket before the first
   // navigation renders anything the user can tap.
