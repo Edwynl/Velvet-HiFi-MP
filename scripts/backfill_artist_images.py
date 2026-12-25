@@ -554,21 +554,67 @@ _RELEASE_TAG = re.compile(
     re.IGNORECASE)
 
 
-def _title_keys(title: str) -> set[str]:
-    """Comparable forms of an album title.
+def _title_forms(title: str) -> tuple[str, str]:
+    """Return the normalized full title and its base before a parenthesis."""
+    normalized = unicodedata.normalize("NFKC", title or "").casefold()
+    normalized = _RELEASE_TAG.sub("", normalized)
+    full = re.sub(r"[^\w]+", "", normalized)
+    base = re.sub(r"[^\w]+", "", normalized.split("(", 1)[0])
+    return full, base or full
 
-    Both the whole title and the part before a parenthetical are used, so
-    "The Time We Dream (feat. FDSM Elite-Voice Choir)" and "The Time We
-    Dream" meet, while "Meet You" and "Meet Yourself" do not.
+
+def _title_keys(title: str) -> set[str]:
+    """Broad keys for finding candidate artists via album search."""
+    return {key for key in _title_forms(title) if key}
+
+
+def _album_title_index(titles: Iterable[str]) -> dict[str, tuple[str, str]]:
+    index: dict[str, tuple[str, str]] = {}
+    for title in sorted(titles):
+        full, base = _title_forms(title)
+        if full:
+            index.setdefault(full, (base, title))
+    return index
+
+
+def _distinct_album_matches(library: Iterable[str], remote: Iterable[str]) -> list[str]:
+    """Return at most one matching release title per base on each side.
+
+    Full titles match first. A plain title may also match a single version
+    with a qualifying suffix. Two different qualifiers require more evidence
+    than their shared base title provides.
     """
-    s = unicodedata.normalize("NFKC", title or "").casefold()
-    s = _RELEASE_TAG.sub("", s)
-    keys = {re.sub(r"[^\w\u4e00-\u9fff]+", "", s)}
-    head = s.split("(")[0]
-    base = re.sub(r"[^\w\u4e00-\u9fff]+", "", head)
-    if base:
-        keys.add(base)
-    return {k for k in keys if k}
+    local_index = _album_title_index(library)
+    remote_index = _album_title_index(remote)
+    used_local: set[str] = set()
+    used_remote: set[str] = set()
+    matched: list[str] = []
+    exact = sorted(
+        local_index.keys() & remote_index.keys(),
+        key=lambda key: (key != local_index[key][0] or key != remote_index[key][0], key),
+    )
+    for full in exact:
+        local_base, _ = local_index[full]
+        remote_base, title = remote_index[full]
+        if local_base not in used_local and remote_base not in used_remote:
+            matched.append(title)
+            used_local.add(local_base)
+            used_remote.add(remote_base)
+
+    local_editions: dict[str, list[str]] = {}
+    remote_editions: dict[str, list[str]] = {}
+    for full, (base, _) in local_index.items():
+        if base not in used_local:
+            local_editions.setdefault(base, []).append(full)
+    for full, (base, _) in remote_index.items():
+        if base not in used_remote:
+            remote_editions.setdefault(base, []).append(full)
+    for base in local_editions.keys() & remote_editions.keys():
+        local_titles = local_editions[base]
+        remote_titles = remote_editions[base]
+        if len(local_titles) == len(remote_titles) == 1 and base in (local_titles[0], remote_titles[0]):
+            matched.append(remote_index[remote_titles[0]][1])
+    return sorted(matched)
 
 
 class Deezer:
@@ -576,9 +622,8 @@ class Deezer:
 
     Deezer's artist pages carry a square picture of the act and, more
     usefully, the act's albums. Comparing those titles with the library's
-    own albums is the strongest identity proof available here: two acts
-    that share several release titles are the same act even when their
-    names differ - 謝凌君 is filed by Deezer as "Lisa Djaati", and the
+    own albums helps corroborate identity when names differ. For example,
+    謝凌君 is filed by Deezer as "Lisa Djaati", and the
     library's 謝凌君 albums turn up under exactly that name.
     """
 
@@ -698,11 +743,8 @@ class Deezer:
             remote = await self.albums(item["id"])
             if not remote:
                 continue
-            remote_keys: set[str] = set()
-            for title in remote:
-                remote_keys |= _title_keys(title)
-            overlap = lib_keys & remote_keys
-            if not overlap:
+            matched = _distinct_album_matches(library_albums, remote)
+            if not matched:
                 continue
             level = "none"
             for name in names:
@@ -711,9 +753,9 @@ class Deezer:
                     "exact": 3}[found] > {"none": 0, "partial": 1, "alias": 2,
                                           "exact": 3}[level]:
                     level = found
-            hits = len(overlap)
-            # Two or more shared release titles identify the act on their
-            # own; one shared title needs the name to agree as well.
+            hits = len(matched)
+            # One release needs name corroboration. Two independent
+            # releases can support a differently named listing.
             if hits >= 2:
                 confidence = "high"
             elif level in ("exact", "alias"):
@@ -724,9 +766,6 @@ class Deezer:
                 confidence = "low"
             if confidence == "low":
                 continue
-            matched = sorted(
-                t for t in remote
-                if _title_keys(t) & lib_keys)[:6]
             result = {
                 "url": url,
                 "deezer_name": item.get("name") or "",
@@ -736,7 +775,7 @@ class Deezer:
                 "matched_albums": matched,
                 "source": "deezer-artist-picture",
                 "confidence": confidence,
-                "reason": "Deezer artist picture, %d album title(s) match the library (%s)"
+                "reason": "Deezer artist picture, %d distinct release(s) match the library (%s)"
                           % (hits, "; ".join(matched[:3]) or "name match"),
                 "reference": "https://www.deezer.com/artist/%d" % item["id"],
             }
@@ -1034,7 +1073,9 @@ async def resolve(apple: Optional[Apple], wiki: Optional[Wiki],
                     "matched_label": found["deezer_name"],
                     "matched_description": "album overlap %d: %s"
                                            % (found["album_overlap"],
-                                              "; ".join(found["matched_albums"])),
+                                              "; ".join(found["matched_albums"][:6])),
+                    "album_overlap": found["album_overlap"],
+                    "matched_albums": found["matched_albums"],
                     "reference": found["reference"]}
         attempts.append("deezer: no discography match")
 
@@ -1342,6 +1383,9 @@ async def run(args: argparse.Namespace) -> int:
                     "rejected_candidates": res.get("rejected_candidates", [])[:6],
                     "rejected_sources": sorted(banned),
                 }
+                if "album_overlap" in res:
+                    row["album_overlap"] = res["album_overlap"]
+                    row["matched_albums"] = res["matched_albums"]
 
                 if res["status"] != "ok":
                     counts["skipped" if res["status"] == "skipped" else

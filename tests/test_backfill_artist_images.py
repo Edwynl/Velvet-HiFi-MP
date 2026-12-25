@@ -205,11 +205,11 @@ class DeezerMatchTests(unittest.TestCase):
 
         return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
-    def _picture(self, albums_by_id, library_albums):
+    def _picture(self, albums_by_id, library_albums, names=None):
         async def run():
             async with self._client(albums_by_id) as client:
                 deezer = backfill.Deezer(client)
-                return await deezer.artist_picture(["謝凌君"], library_albums)
+                return await deezer.artist_picture(names or ["謝凌君"], library_albums)
 
         return asyncio.run(run())
 
@@ -222,7 +222,52 @@ class DeezerMatchTests(unittest.TestCase):
         self.assertEqual(found["deezer_name"], "Lisa Djaati")
         self.assertEqual(found["source"], "deezer-artist-picture")
         self.assertEqual(found["confidence"], "high")
-        self.assertGreaterEqual(found["album_overlap"], 2)
+        self.assertEqual(found["album_overlap"], 3)
+
+    def test_one_parenthetical_album_does_not_identify_an_unrelated_artist(self):
+        found = self._picture({2: ["Echo (Live)"]}, ["Echo (Live)"])
+        self.assertIsNone(found)
+
+    def test_duplicates_and_title_variants_count_once(self):
+        found = self._picture(
+            {1: ["Ｅｃｈｏ", "Echo - Single", "Echo (Live)", "Echo (Live)",
+                 "Night Drive (feat. Guest)"]},
+            ["Echo - Single", "Echo (Live)", "Echo (Live)", "Night Drive"])
+        self.assertIsNotNone(found)
+        self.assertEqual(found["album_overlap"], 2)
+        self.assertEqual(len(found["matched_albums"]), 2)
+        self.assertIn("Night Drive (feat. Guest)", found["matched_albums"])
+
+    def test_one_album_with_confirmed_name_still_counted_once(self):
+        found = self._picture({1: ["Echo (Live)"]}, ["Echo (Live)"], names=["Lisa Djaati"])
+        self.assertIsNotNone(found)
+        self.assertEqual(found["album_overlap"], 1)
+        self.assertEqual(found["confidence"], "high")
+
+    def test_two_different_qualified_titles_are_not_a_match_on_the_shared_stem(self):
+        found = self._picture(
+            {1: ["Echo (Live)", "Shared Album"]}, ["Echo (Remix)", "Shared Album"])
+        self.assertIsNone(found)
+
+    def test_ambiguous_title_variant_does_not_add_a_second_match(self):
+        found = self._picture(
+            {1: ["Echo (Live)", "Echo (Remix)", "Shared Album"]}, ["Echo", "Shared Album"])
+        self.assertIsNone(found)
+
+    def test_prefers_exact_title_over_another_edition(self):
+        found = self._picture(
+            {1: ["Echo (Live)", "Echo", "Shared Album"]}, ["Echo", "Shared Album"])
+        self.assertIsNotNone(found)
+        self.assertEqual(found["album_overlap"], 2)
+        self.assertEqual(found["matched_albums"], ["Echo", "Shared Album"])
+
+    def test_independent_albums_win_over_inflated_title_keys(self):
+        found = self._picture(
+            {1: ["Shared One", "Shared Two"], 2: ["Echo (Live)", "Echo (Remix)", "Echo"]},
+            ["Shared One", "Shared Two", "Echo (Live)", "Echo (Remix)", "Echo"])
+        self.assertIsNotNone(found)
+        self.assertEqual(found["deezer_name"], "Lisa Djaati")
+        self.assertEqual(found["album_overlap"], 2)
 
     def test_act_without_overlapping_albums_is_not_used(self):
         found = self._picture(
@@ -260,6 +305,8 @@ class ResolveSourceTests(unittest.TestCase):
         found = asyncio.run(run())
         self.assertEqual(found["source"], "deezer-artist-picture")
         self.assertEqual(found["status"], "ok")
+        self.assertEqual(found["album_overlap"], 2)
+        self.assertEqual(found["matched_albums"], ["A", "B"])
 
 
 if __name__ == "__main__":
