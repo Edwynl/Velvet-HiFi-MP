@@ -17,7 +17,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 FILES = ['bridge.py', 'queue_sync.js', 'config.example.json', 'start_bridge.bat', 'run_tests.bat',
-         'README_安装说明.md', '实机验收清单.md', 'REVIEW_2026-11-15.md', 'REVIEW_0.1.14.md',
+         'README_安装说明.md', '实机验收清单.md', 'REVIEW_2026-11-15.md', 'REVIEW_0.1.14.md', 'REVIEW_0.1.15.md',
          'VERSION.txt', 'TEST_RESULTS.md', 'build_zip.py',
          'tests/test_bridge.py', 'tests/queue_sync.test.mjs']
 

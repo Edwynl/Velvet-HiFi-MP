@@ -1,3 +1,3 @@
-Velvet Remote Bridge 0.1.14
-Acceptance beta validated 2026-11-15 against main f247682 (stereo FLAC); multichannel original relay requires server compat=off support.
+Velvet Remote Bridge 0.1.15
+Acceptance beta checked against isolated main f247682 with a simulated renderer.
 Standalone Windows, Python 3.10+, no third-party Python dependencies.

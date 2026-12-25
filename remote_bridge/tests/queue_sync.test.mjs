@@ -47,7 +47,8 @@ function element() {
 }
 
 function page({ queue = [5, 6, 7], index = 0, current = 5, casting = true, session = null, bridge = null,
-  ensureAdminSession = null, hang = () => false, stallBody = () => false, fastTimers = false } = {}) {
+  ensureAdminSession = null, hang = () => false, stallBody = () => false, beforeReply = async () => {},
+  fastTimers = false } = {}) {
   const calls = [];
   const played = [];
   const zones = [];
@@ -108,6 +109,7 @@ function page({ queue = [5, 6, 7], index = 0, current = 5, casting = true, sessi
         // Headers in, then the body never comes, whatever the signal says.
         return { ok: true, status: 200, json: () => new Promise(() => {}) };
       }
+      await beforeReply(path, init);
       if (path === '/api/bridge/session' || path.startsWith('/api/bridge/session/')) return respond(200, bridge.get());
       if (path.startsWith('/api/bridge/queue/')) return respond(...bridge.post(JSON.parse(init.body)));
       const track = path.match(/^\/api\/tracks\/(\d+)$/);
@@ -628,6 +630,80 @@ test('resume preserves an explicit pending control and retries reconciliation af
   await api.sync();
   assert.equal(context.polling, true);
   assert.equal(casts().length, 0);
+});
+
+for (const action of ['browser', 'new renderer', 'same renderer cast', 'completed pause']) {
+  test(`a late resume session cannot override ${action}`, async () => {
+    let release;
+    const reply = new Promise(resolve => { release = resolve; });
+    const { context, state, casts } = page({ session: advanced, beforeReply: () => reply });
+    const sync = context.emit('online');
+    if (action === 'browser' || action === 'new renderer') {
+      context.activateZone({ type: action === 'browser' ? 'browser' : 'cast' });
+      state.zoneEpoch++;
+      state.outputMode = action === 'browser' ? 'browser' : 'cast';
+      state.castDevice = action === 'browser' ? null : { udn: 'uuid:other' };
+    } else if (action === 'same renderer cast') {
+      state.castSeq++;
+    } else {
+      state.castControlSeq = 1;
+    }
+    state.playing = false;
+    release();
+    await sync;
+    assert.equal(state.currentTrack.id, 5);
+    assert.equal(state.playing, false);
+    assert.equal(context.polling, undefined);
+    assert.equal(casts().length, 0);
+  });
+}
+
+test('switching outputs while metadata is pending discards the old session', async () => {
+  let release, reading;
+  const reply = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { reading = resolve; });
+  const session = { ...advanced, ids: [88], track_id: 88, queue_index: 0 };
+  const { context, state, api } = page({ session, beforeReply: path => {
+    if (path === '/api/tracks/88') { reading(); return reply; }
+  } });
+  const sync = api.sync();
+  await started;
+  context.activateZone({ type: 'cast', udn: 'uuid:new' });
+  state.castDevice = { udn: 'uuid:new' };
+  release();
+  await sync;
+  assert.equal(state.currentTrack.id, 5);
+  assert.equal(context.polling, undefined);
+});
+
+test('cancelling an old admin dialog does not restore its queue on another output', async () => {
+  const dialog = adminDialog();
+  const bridge = new FakeBridge({ ...advanced, track_id: 5, queue_index: 0 });
+  const { context, state, api } = page({ bridge, ensureAdminSession: dialog.ensureAdminSession });
+  await api.sync();
+  bridge.locked = true;
+  state.queue.push({ id: 42 });
+  const sync = api.sync();
+  await settle();
+  assert.equal(dialog.opened, 1);
+  context.activateZone({ type: 'browser' });
+  state.outputMode = 'browser';
+  state.castDevice = null;
+  state.queue = [{ id: 99 }];
+  state.currentTrack = state.queue[0];
+  dialog.answer(false);
+  await sync;
+  assert.deepEqual(ids(state), [99]);
+});
+
+test('media errors surface even when the skipped track list is unchanged', async () => {
+  const bridge = new FakeBridge({ ...advanced, track_id: 5, queue_index: 0 });
+  const { context, api } = page({ bridge });
+  await api.sync();
+  bridge.edit({ media_error: 'Parent Velvet media request returned HTTP 502' });
+  await api.sync();
+  await api.sync();
+  assert.equal(context.toasts.filter(msg => msg.includes('HTTP 502')).length, 1);
 });
 
 test('loading stops when the page moves to another queue', async () => {

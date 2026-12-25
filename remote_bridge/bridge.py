@@ -138,6 +138,11 @@ COVER_RE = re.compile(r'^/media/([A-Za-z0-9_-]{24,120})/cover\.jpg$')
 MIME = {'flac': 'audio/flac', 'wav': 'audio/wav', 'aiff': 'audio/aiff',
         'aif': 'audio/aiff', 'mp3': 'audio/mpeg', 'm4a': 'audio/mp4',
         'alac': 'audio/mp4', 'aac': 'audio/aac', 'ogg': 'audio/ogg'}
+ORIGINAL_UNAVAILABLE = 'Parent Velvet only offers a stereo downmix for this track. Play it in the browser.'
+
+
+def original_stream_path(track_id: int) -> str:
+    return f'/api/stream/{track_id}?upsample=none&replaygain=off&compat=off'
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -330,6 +335,8 @@ class MediaGrant:
     mime: str
     extension: str
     album_id: int = 0
+    media_state: str = 'waiting'
+    media_error: str | None = None
 
     def url(self, cfg: BridgeConfig) -> str:
         return f'http://{cfg.lan_ip}:{cfg.media_port}/media/{self.token}/{self.track_id}.{self.extension}'
@@ -668,13 +675,20 @@ class Bridge:
         except (ET.ParseError, ValueError):
             return None
 
-    def discover(self, *, force=False) -> list[Renderer]:
+    def _fresh_devices(self, now: float) -> list[Renderer]:
+        return [device for udn, device in self.devices.items()
+                if now - self.device_seen.get(udn, now) < DEVICE_CACHE_TTL]
+
+    def discover(self, *, force=False, wait_for_scan=False) -> list[Renderer]:
         with self.lock:
-            if not force and time.monotonic() - self.last_scan < 40:
-                return list(self.devices.values())
+            now = time.monotonic()
+            if not force and now - self.last_scan < 40:
+                return self._fresh_devices(now)
         if not self.scan_lock.acquire(blocking=False):
+            if wait_for_scan and self.scan_lock.acquire(timeout=SCAN_BUDGET + 0.5):
+                self.scan_lock.release()
             with self.lock:
-                return list(self.devices.values())
+                return self._fresh_devices(time.monotonic())
         found: dict[str, Renderer] = {}
         deadline = time.monotonic() + SCAN_BUDGET
         try:
@@ -727,11 +741,14 @@ class Bridge:
                 self.devices.update(found)
                 self.device_seen.update({udn: now for udn in found})
                 for udn in list(self.devices):
-                    if now - self.device_seen[udn] >= DEVICE_CACHE_TTL:
+                    # A paused or playing session still needs its last verified
+                    # endpoint for position, Pause and Stop when SSDP is silent.
+                    session = self.sessions.get(udn)
+                    if now - self.device_seen[udn] >= DEVICE_CACHE_TTL and (session is None or session.idle):
                         self.devices.pop(udn, None)
                         self.device_seen.pop(udn, None)
                 self.last_scan = now
-                cached = list(self.devices.values())
+                cached = self._fresh_devices(now)
             self.scan_lock.release()
         return sorted(cached, key=lambda d: (self.cfg.preferred_renderer.lower() not in d.name.lower(), d.name.lower()))
 
@@ -859,13 +876,19 @@ class Bridge:
         except (ValueError, ET.ParseError):
             return 0.0, 0.0, ''
 
-    def ensure_device(self, udn: str) -> Renderer:
+    def ensure_device(self, udn: str, *, refresh_stale=False) -> Renderer:
+        def current():
+            now = time.monotonic()
+            if refresh_stale and now - self.device_seen.get(udn, now) >= DEVICE_CACHE_TTL:
+                return None
+            return self.devices.get(udn)
+
         with self.lock:
-            device = self.devices.get(udn)
+            device = current()
         if not device:
-            self.discover(force=True)
+            self.discover(force=True, wait_for_scan=refresh_stale)
             with self.lock:
-                device = self.devices.get(udn)
+                device = current()
         if not device:
             raise HTTPFailure(404, 'EXN100 is not discovered; check LAN/Wi-Fi and Windows firewall')
         return device
@@ -1033,7 +1056,6 @@ class Bridge:
         with self.in_flight(udn):
             generation = self.arrive(udn)
             self.authorize_control(credential, cookie)
-            device = self.ensure_device(udn)
             raw_id = payload.get('track_id')
             if type(raw_id) is not int or raw_id < 1:
                 raise HTTPFailure(400, 'Invalid track_id')
@@ -1053,6 +1075,7 @@ class Bridge:
             # Sent by queue_sync.js with each cast; a malformed one only costs
             # the auto-advance (the cast itself still plays).
             queue = parse_queue(payload.get('bridge_queue'), raw_id)
+            device = self.ensure_device(udn, refresh_stale=True)
             self.commit(udn, generation, 'Cast')
             if rid:
                 with self.lock:
@@ -1070,7 +1093,7 @@ class Bridge:
         grant = None
         set_uri_accepted = False
         started = time.monotonic()
-        LOG.info('Cast starting: renderer=%s track=%s', device.name, track_id)
+        LOG.info('Cast starting: renderer=%s track=%s sequence=%s', device.name, track_id, generation)
         try:
             track = self.upstream_json(f'/api/tracks/{track_id}', credential)
             ext = str(track.get('format') or '').lower().lstrip('.')
@@ -1081,6 +1104,17 @@ class Bridge:
                 raise HTTPFailure(415, 'This track format is not yet supported by the remote bridge')
             if int(track.get('id', 0)) != track_id:
                 raise HTTPFailure(502, 'Parent Velvet returned the wrong track')
+            channels = int(track.get('channels') or 0)
+            if channels > 2 or ext in ('m4a', 'alac', 'aac'):
+                # These sources can be downmixed by the parent. Check before
+                # replacing the URI of the track already playing on the renderer.
+                headers = {'X-API-Key': credential} if credential else {}
+                with self.upstream(original_stream_path(track_id), method='HEAD', headers=headers) as response:
+                    if response.headers.get('X-Output-Mode') == 'CompatibilityTranscode':
+                        raise HTTPFailure(415, ORIGINAL_UNAVAILABLE, 'original_source_unavailable')
+                    if response.status != 200:
+                        raise HTTPFailure(404 if response.status == 404 else 502,
+                                          'Parent Velvet could not serve the original file')
             with self.lock_for(udn):
                 with self.lock:
                     if self.generations.get(udn) != generation:
@@ -1136,8 +1170,8 @@ class Bridge:
                         self.grants.pop(grant.token, None)
                     result = {'success': False, 'transport': 'failed',
                               'error': f'{device.name} rejected the stream URL'}
-                    LOG.warning('Cast failed: renderer=%s track=%s stage=SetAVTransportURI elapsed=%.1fs',
-                                device.name, track_id, time.monotonic() - started)
+                    LOG.warning('Cast failed: renderer=%s track=%s sequence=%s stage=SetAVTransportURI elapsed=%.1fs',
+                                device.name, track_id, generation, time.monotonic() - started)
                     self._store_result(udn, rid, result)
                     return result
                 # A Pause sent after this cast may already have run (it did not
@@ -1162,16 +1196,23 @@ class Bridge:
                     self._start_session(udn, track_id, credential, grant.token,
                                         queue or QueueSpec((track_id,), 0, 'none'), auto=expect_token is not None,
                                         duration=float(track.get('duration') or 0))
-                result = self._play_result(transport, sought)
-                LOG.info('Cast finished: renderer=%s track=%s transport=%s elapsed=%.1fs',
-                         device.name, track_id, transport, time.monotonic() - started)
+                with self.lock:
+                    media_state = self.grants.get(grant.token, grant).media_state
+                result = self._play_result(transport, sought, media_state=media_state)
+                LOG.info('Cast command finished: renderer=%s track=%s sequence=%s transport=%s media=%s elapsed=%.1fs',
+                         device.name, track_id, generation, transport, media_state, time.monotonic() - started)
                 self._store_result(udn, rid, result)
                 return result
         except HTTPFailure as exc:
             if grant is not None and not set_uri_accepted:
                 with self.lock:
                     self.grants.pop(grant.token, None)
-            self._store_result(udn, rid, {'success': False, 'error': exc.reason})
+            LOG.warning('Cast request failed: renderer=%s track=%s sequence=%s status=%s elapsed=%.1fs',
+                        device.name, track_id, generation, exc.status, time.monotonic() - started)
+            result = {'success': False, 'error': exc.reason}
+            if exc.code:
+                result['code'] = exc.code
+            self._store_result(udn, rid, result)
             raise
         except (TypeError, ValueError, KeyError) as exc:
             self._store_result(udn, rid, {'success': False, 'error': 'Invalid track metadata'})
@@ -1299,14 +1340,23 @@ class Bridge:
             cancel.cancel()
         return answer[0] if answer else None
 
-    @staticmethod
-    def _session_answer(udn: str, device: Renderer, session: QueueSession, state: str, position: float) -> dict:
+    def _session_answer(self, udn: str, device: Renderer, session: QueueSession, state: str, position: float) -> dict:
+        grant = self.grants.get(session.token)
         return {'active': True, 'udn': udn, 'name': device.name, 'track_id': session.track_id,
                 'queue_index': session.index, 'queue_length': len(session.ids), 'ids': list(session.ids),
                 'repeat': session.repeat, 'revision': session.revision,
                 'advance_seq': session.advance_seq, 'idle': session.idle, 'state': state,
                 'position': position, 'skipped': [{'track_id': t, 'error': e} for t, e in session.skipped],
-                'error': session.error}
+                'error': session.error, 'media_state': grant.media_state if grant else None,
+                'media_error': grant.media_error if grant else None}
+
+    def note_media(self, grant: MediaGrant, state: str, error: str | None = None) -> None:
+        with self.lock:
+            latest = self.grants.get(grant.token)
+            if not latest or (latest.media_state, latest.media_error) == (state, error):
+                return
+            self.grants[grant.token] = replace(latest, media_state=state, media_error=error)
+        LOG.info('Cast media: track=%s state=%s', grant.track_id, state)
 
     @staticmethod
     def next_index(session: QueueSession | QueueSpec, after: int | None = None) -> int | None:
@@ -1691,13 +1741,22 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 # Relay original FLAC bytes, with Range/HEAD support and NO transcoding.
                 # compat=off: main's default turns files a browser cannot decode
                 # (multichannel FLAC, E-AC3) into a stereo WAV.
-                with bridge.open_media(f'/api/stream/{grant.track_id}?upsample=none&replaygain=off&compat=off',
+                with bridge.open_media(original_stream_path(grant.track_id),
                                        self.command, headers, stream) as upstream:
                     # A parent without compat=off ignores it and sends that WAV.
                     if upstream.headers.get('X-Output-Mode') == 'CompatibilityTranscode':
-                        LOG.warning('Parent Velvet only offers a downmix of track %s; update it', grant.track_id)
-                        raise HTTPFailure(502, 'Parent Velvet must be updated to relay the original file')
-                    self.relay(upstream, stream_timeout=MEDIA_STALL_TIMEOUT, cancelled=stream.cancelled)
+                        LOG.warning('Parent Velvet returned a downmix for track %s; source relay refused', grant.track_id)
+                        raise HTTPFailure(502, ORIGINAL_UNAVAILABLE)
+                    if upstream.status not in (200, 206, 416):
+                        bridge.note_media(grant, 'failed', f'Parent Velvet media request returned HTTP {upstream.status}')
+                    on_first_chunk = None
+                    if upstream.status in (200, 206):
+                        on_first_chunk = lambda: bridge.note_media(grant, 'streaming')
+                    self.relay(upstream, stream_timeout=MEDIA_STALL_TIMEOUT, cancelled=stream.cancelled,
+                               on_first_chunk=on_first_chunk)
+            except HTTPFailure as exc:
+                bridge.note_media(grant, 'failed', exc.reason)
+                raise
             finally:
                 keep_awake(False)
 
@@ -1857,7 +1916,7 @@ class BridgeHandler(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
     def relay(self, upstream, stream_timeout: float = CONTROL_STREAM_TIMEOUT,
-              cancelled: threading.Event | None = None):
+              cancelled: threading.Event | None = None, on_first_chunk=None):
         status = getattr(upstream, 'status', None) or upstream.code
         self.send_response(status)
         for key, value in upstream.headers.items():
@@ -1881,6 +1940,9 @@ class BridgeHandler(BaseHTTPRequestHandler):
                 if not chunk:
                     break
                 self.send_body(chunk, stream_timeout, cancelled)
+                if on_first_chunk:
+                    on_first_chunk()
+                    on_first_chunk = None
 
     def send_body(self, chunk: bytes, stream_timeout: float, cancelled: threading.Event | None):
         view = memoryview(chunk)

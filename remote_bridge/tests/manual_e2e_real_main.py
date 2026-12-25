@@ -5,7 +5,7 @@ Not run by unittest discovery. From the repository root:
 Needs ffmpeg (FFMPEG env var or PATH); uses temporary library/security and a random loopback port.
 E2E_SERVER_ROOT selects a separate server checkout (read only).
 E2E_CHANNELS=6 tests a multichannel source: still the original for the renderer, a downmix for the phone.
-E2E_EXPECT_REFUSAL=1 expects an old parent's compatibility transcode to be rejected.
+E2E_EXPECT_REFUSAL=1 expects unsupported source relay to be rejected before casting.
 """
 import hashlib, http.client, ipaddress, json, os, re, secrets, socket, subprocess, sys, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import urlparse, quote
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
+from PIL import Image
 
 WT = Path(sys.argv[1])
 SERVER_ROOT = Path(os.environ.get('E2E_SERVER_ROOT', str(WT)))
@@ -32,6 +33,7 @@ if PORT in (8765, 8766):
 tmp = Path(tempfile.mkdtemp(prefix='velvet-e2e-'))
 music = tmp / 'music' / '徐佳莹' / 'E2E Album'
 music.mkdir(parents=True)
+Image.new('RGB', (48, 48), '#446688').save(music / 'cover.jpg')
 flac = music / '01 测试曲.flac'
 subprocess.run([FFMPEG, '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=997:sample_rate=96000:duration=20',
                 '-ac', CHANNELS, '-c:a', 'flac', '-sample_fmt', 's32', '-bits_per_raw_sample', '24',
@@ -53,7 +55,8 @@ salt = secrets.token_bytes(32)
     'digest': hashlib.pbkdf2_hmac('sha256', password.encode(), salt, 600000).hex(),
 }), encoding='utf-8')
 launch = ('import pathlib, sys, security; security.CONFIG_DIR = pathlib.Path(sys.argv[1]); '
-          "security.CONFIG_FILE = security.CONFIG_DIR / 'security.json'; import uvicorn; "
+          "security.CONFIG_FILE = security.CONFIG_DIR / 'security.json'; import uvicorn, upnp_server; "
+          "upnp_server.refresh_renderers_async = lambda: None; "
           "uvicorn.run('server:app', host='127.0.0.1', port=int(sys.argv[2]), proxy_headers=False)")
 srv = subprocess.Popen([PY, '-c', launch, str(security_dir), str(PORT)],
                        cwd=SERVER_ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -178,18 +181,15 @@ try:
     check('zones without API key (passwordless parent)', s == 200 and b'EXN100' in b, (s, b[:200]))
     s, _, b = phone(f'/api/cast/{udn}', 'POST', {'track_id': TID, 'dsp_profile_id': None, 'request_id': 'e2e-1'})
     res = json.loads(b)
-    check('cast success', s == 200 and res.get('success') and res.get('transport') == 'playing', (s, res))
-    for _ in range(100):
-        if state['transport'] == 'PLAYING': break
-        time.sleep(0.1)
-    f = state['fetch']
     if EXPECT_REFUSAL:
-        for name in ('head', 'full', 'range', 'suffix', 'past'):
-            status, headers, body = f[name]
-            check(f'{name}: compatibility transcode refused', status == 502 and
-                  headers.get('content-type', '').startswith('application/json') and
-                  (not body if name == 'head' else b'Parent Velvet must be updated' in body), status)
+        check('cast rejected before sending a new URI', s == 415 and res.get('code') == 'original_source_unavailable', (s, res))
+        check('renderer and grants untouched', state['uri'] is None and not core.grants)
     else:
+        check('cast command accepted', s == 200 and res.get('success') and res.get('transport') == 'playing', (s, res))
+        for _ in range(100):
+            if state['transport'] == 'PLAYING': break
+            time.sleep(0.1)
+        f = state['fetch']
         hs, hh, hb = f['head']
         check('HEAD 200, length, no body', hs == 200 and int(hh.get('content-length', -1)) == len(SRC) and hb == b'', (hs, hh))
         check('HEAD DLNA headers', hh.get('contentfeatures.dlna.org', '').startswith('DLNA.ORG_PN=FLAC') and
@@ -203,20 +203,24 @@ try:
         check('suffix Range bytes=-500', ss == 206 and sb == SRC[-500:], (ss, len(sb)))
         ps, ph, pb = f['past']
         check('unsatisfiable Range -> 416 + Content-Range', ps == 416 and ph.get('content-range') == f'bytes */{len(SRC)}', (ps, ph))
-    meta = state['meta']
-    check('DIDL OP=01 + 96k/24bit', 'DLNA.ORG_OP=01' in meta and 'sampleFrequency="96000"' in meta and 'bitsPerSample="24"' in meta, meta[:400])
-    if 'art' in f:
-        print('album art fetch status', f['art'][0], len(f['art'][1]))
-    s, _, b = phone(f'/api/cast/status/{udn}')
-    st = json.loads(b)
-    check('status track_id', s == 200 and st.get('track_id') == TID and st.get('state') == 'PLAYING', st)
+        meta = state['meta']
+        check('DIDL OP=01 + 96k/24bit', 'DLNA.ORG_OP=01' in meta and 'sampleFrequency="96000"' in meta and 'bitsPerSample="24"' in meta)
+        art_status, art_body = f.get('art', (None, b''))
+        check('renderer album art returns JPEG', art_status == 200 and art_body.startswith(b'\xff\xd8'))
+        s, _, b = phone(f'/api/cast/status/{udn}')
+        st = json.loads(b)
+        check('status track_id', s == 200 and st.get('track_id') == TID and st.get('state') == 'PLAYING', st)
+        s, _, b = phone(f'/api/bridge/session/{udn}')
+        playing_session = json.loads(b)
+        check('session confirms renderer state and media', s == 200 and
+              playing_session.get('state') == 'PLAYING' and playing_session.get('media_state') == 'streaming')
+        # Foreign LAN host with the ticket.
+        p = urlparse(state['uri'])
+        c = http.client.HTTPConnection(p.hostname, p.port, timeout=10, source_address=('127.0.0.3', 0))
+        c.request('GET', p.path); r = c.getresponse(); r.read()
+        check('ticket refused from another LAN IP', r.status == 403, r.status)
     s, _, b = phone(f'/api/cast/result/{udn}/e2e-1')
     check('cast result done', json.loads(b).get('done') is True, b)
-    # foreign LAN host with the ticket
-    p = urlparse(state['uri'])
-    c = http.client.HTTPConnection(p.hostname, p.port, timeout=10, source_address=('127.0.0.3', 0))
-    c.request('GET', p.path); r = c.getresponse(); r.read()
-    check('ticket refused from another LAN IP', r.status == 403, r.status)
     # browser path via bridge (ticket)
     s, _, b = phone('/api/stream-ticket', 'POST')
     tk = json.loads(b).get('ticket')
@@ -225,11 +229,12 @@ try:
         check('phone browser stream via bridge is a downmix', s == 200 and b[:4] == b'RIFF', s)
     else:
         check('phone browser stream via bridge identical', s == 200 and hashlib.sha256(b).hexdigest() == SHA, s)
-    s, _, b = phone(f'/api/cast/control/{udn}/Stop', 'POST')
-    check('Stop success', json.loads(b).get('success') is True, b)
-    c = http.client.HTTPConnection(p.hostname, p.port, timeout=10, source_address=('127.0.0.2', 0))
-    c.request('GET', p.path); r = c.getresponse(); r.read()
-    check('ticket revoked after Stop', r.status == 403, r.status)
+    if not EXPECT_REFUSAL:
+        s, _, b = phone(f'/api/cast/control/{udn}/Stop', 'POST')
+        check('Stop success', json.loads(b).get('success') is True, b)
+        c = http.client.HTTPConnection(p.hostname, p.port, timeout=10, source_address=('127.0.0.2', 0))
+        c.request('GET', p.path); r = c.getresponse(); r.read()
+        check('ticket revoked after Stop', r.status == 403, r.status)
     s, _, _ = phone('/api/zones', headers={'Host': 'attacker.example:8877'})
     check('DNS-rebinding Host refused', s == 421, s)
     s, _, _ = phone(f'/api/cast/{udn}', 'POST', {'track_id': TID}, headers={'Origin': 'http://evil.example'})

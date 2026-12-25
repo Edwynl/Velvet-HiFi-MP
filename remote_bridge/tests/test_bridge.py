@@ -67,7 +67,7 @@ class ParentHandler(BaseHTTPRequestHandler):
             else:
                 self.reply({'id': 5, 'title': '测试 测试', 'artist_name': '徐佳莹',
                             'album_title': 'Album', 'album_id': 9, 'duration': 210, 'format': 'FLAC',
-                            'file_size': len(AUDIO), 'channels': 2,
+                            'file_size': len(AUDIO), 'channels': 6 if Parent.multichannel else 2,
                             'sample_rate': 96000, 'bit_depth': 24, 'file_path': 'D:/Music/t.flac'})
         elif re.fullmatch(r'/api/tracks/(6|7|8|98)', self.path):
             # The rest of the album, for queue tests (track 8 lasts over an hour).
@@ -563,8 +563,9 @@ class ServerFixture(unittest.TestCase):
 
     def test_partial_ssdp_scan_does_not_lose_exn100_or_break_next_cast(self):
         other = bridge.Renderer('uuid:tv', 'TV', '127.0.0.2', 'http://127.0.0.2/control')
-        self.core.device_seen[self.UDN] = 100
-        devices = self.scan_found({other.udn: other}, 110)
+        now = time.monotonic()
+        self.core.device_seen[self.UDN] = now - 10
+        devices = self.scan_found({other.udn: other}, now)
         self.assertIn(self.renderer, devices)
         self.assertIn(other, devices)
         self.cast_ok()  # the endpoint is still usable without another discovery
@@ -580,6 +581,60 @@ class ServerFixture(unittest.TestCase):
         self.assertIn(refreshed, self.scan_found({self.UDN: refreshed}, 200))
         self.assertIn(refreshed, self.scan_found({}, 300))
         self.assertEqual(self.core.devices[self.UDN].control_url, refreshed.control_url)
+
+    def test_expired_device_is_rediscovered_for_a_new_cast(self):
+        refreshed = bridge.Renderer(self.UDN, self.renderer.name, '127.0.0.2', 'http://127.0.0.2/new')
+        self.core.device_seen[self.UDN] = time.monotonic() - bridge.DEVICE_CACHE_TTL - 1
+        with patch.object(bridge.socket, 'socket'), patch.object(bridge, 'SSDP_WINDOW', 0), \
+                patch.object(self.core, 'describe', return_value={self.UDN: refreshed}) as describe:
+            self.assertEqual(self.core.ensure_device(self.UDN, refresh_stale=True), refreshed)
+        self.assertEqual(describe.call_count, 1)
+
+    def test_new_cast_can_use_the_result_of_a_scan_already_in_flight(self):
+        refreshed = bridge.Renderer(self.UDN, self.renderer.name, '127.0.0.2', 'http://127.0.0.2/new')
+        self.core.device_seen[self.UDN] = time.monotonic() - bridge.DEVICE_CACHE_TTL - 1
+        waiting = threading.Event()
+        lock = self.core.scan_lock
+        answer = []
+        describe = self.core.describe
+        class ObservedLock:
+            def acquire(self, blocking=True, timeout=-1):
+                if blocking:
+                    waiting.set()
+                return lock.acquire(blocking, timeout)
+
+            def release(self):
+                lock.release()
+
+        def worker():
+            try:
+                answer.append(self.core.ensure_device(self.UDN, refresh_stale=True))
+            except bridge.HTTPFailure as error:
+                answer.append(error)
+        with patch.object(self.core, 'describe', wraps=describe) as unexpected_scan, \
+                patch.object(self.core, 'scan_lock', ObservedLock()):
+            with lock:
+                thread = threading.Thread(target=worker, daemon=True)
+                thread.start()
+                self.assertTrue(waiting.wait(1))
+                with self.core.lock:
+                    self.core.devices[self.UDN] = refreshed
+                    self.core.device_seen[self.UDN] = time.monotonic()
+            thread.join(2)
+            unexpected_scan.assert_not_called()
+        self.assertEqual(answer, [refreshed])
+
+    def test_expired_active_renderer_hidden_from_discovery_but_available_to_stop(self):
+        self.cast_ok()
+        self.core.device_seen[self.UDN] = 100
+        self.assertNotIn(self.renderer, self.scan_found({}, 100 + bridge.DEVICE_CACHE_TTL))
+        with patch.object(self.core, 'soap', return_value=b'ok') as soap, \
+                patch.object(self.core, 'discover') as discover:
+            self.assertTrue(self.core.control(self.UDN, 'Stop', CREDENTIAL, cookie=COOKIE)['success'])
+            soap.assert_called_once_with(self.renderer, 'Stop', {})
+            discover.assert_not_called()
+        self.assertNotIn(self.UDN, self.core.sessions)
+        self.assertFalse(self.core.grants)
 
     def test_rebinding_host_rejected(self):
         status, _, _ = self.request('/api/zones', headers={'X-API-Key': CREDENTIAL,
@@ -625,9 +680,9 @@ class ServerFixture(unittest.TestCase):
         self.assertEqual((status, data, hdr['Content-Range']), (206, AUDIO[4:8], f'bytes 4-7/{len(AUDIO)}'))
 
     def test_downmix_from_a_parent_without_compat_off_is_refused(self):
-        # Announced to the renderer as the source format, so never passed on.
-        self.parent_with_multichannel_track(knows_compat_off=False)
+        # The parent changes after a grant was issued. Relay still refuses the downmix.
         _, grant = self.cast_ok()
+        self.parent_with_multichannel_track(knows_compat_off=False)
         path = f'/media/{grant.token}/{grant.track_id}.{grant.extension}'
         for method in ('GET', 'HEAD'):
             status, hdr, data = self.request(path, role='media', method=method)
@@ -635,6 +690,30 @@ class ServerFixture(unittest.TestCase):
             self.assertNotIn(DOWNMIX, data)
             self.assertNotIn('X-Output-Mode', hdr)
             self.assertNotEqual(hdr.get('Content-Type'), 'audio/wav')
+        self.assertEqual(self.core.grants[grant.token].media_state, 'failed')
+        self.assertEqual(self.core.grants[grant.token].media_error, bridge.ORIGINAL_UNAVAILABLE)
+
+    def test_downmix_is_reported_before_touching_the_current_renderer(self):
+        _, original = self.cast_ok()
+        self.parent_with_multichannel_track(knows_compat_off=False)
+        with patch.object(self.core, 'soap') as soap:
+            status, _, data = self.request('/api/cast/' + self.UDN, method='POST',
+                body={'track_id': 5, 'request_id': 'multichannel'},
+                headers={'X-API-Key': CREDENTIAL, 'Cookie': COOKIE})
+            soap.assert_not_called()
+        self.assertEqual(status, 415, data)
+        self.assertEqual(json.loads(data)['code'], 'original_source_unavailable')
+        self.assertEqual(self.core.sessions[self.UDN].token, original.token)
+        self.assertEqual(list(self.core.grants), [original.token])
+
+    def test_media_serving_separate_from_cast_command_and_head(self):
+        _, grant = self.cast_ok()
+        path = f'/media/{grant.token}/{grant.track_id}.{grant.extension}'
+        self.assertEqual(self.core.grants[grant.token].media_state, 'waiting')
+        self.assertEqual(self.request(path, role='media', method='HEAD')[0], 200)
+        self.assertEqual(self.core.grants[grant.token].media_state, 'waiting')
+        self.assertEqual(self.request(path, role='media')[0], 200)
+        self.assertEqual(self.core.grants[grant.token].media_state, 'streaming')
 
     def test_unparseable_range_served_whole(self):
         _, grant = self.cast_ok()

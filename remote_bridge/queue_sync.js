@@ -138,12 +138,20 @@
   // A fresh page may reattach until the user picks an output or plays
   // something here: from then on the page is theirs, never taken over.
   let userTookOver = false;
+  let outputIntent = 0;
+  let outputChanges = 0;
   if (typeof activateZone === 'function') {
     const velvetActivateZone = activateZone;
     // eslint-disable-next-line no-global-assign
-    activateZone = function bridgeActivateZone(...args) {
+    activateZone = async function bridgeActivateZone(...args) {
       userTookOver = true;
-      return velvetActivateZone.apply(this, args);
+      outputIntent++;
+      outputChanges++;
+      try {
+        return await velvetActivateZone.apply(this, args);
+      } finally {
+        outputChanges--;
+      }
     };
   }
 
@@ -242,16 +250,28 @@
   // Show what the bridge's session plays (with `merged`, its queue and
   // repeat as reconciled), exactly as Velvet does after a confirmed cast,
   // but without casting: the renderer already plays it.
-  async function adopt(session, merged, { attach = false } = {}) {
+  function sessionGuard() {
+    const { outputMode, currentTrack, zoneEpoch, castSeq, castControlSeq } = state;
+    const udn = state.castDevice?.udn;
+    const intent = outputIntent;
+    return () => outputChanges === 0 && outputIntent === intent && state.outputMode === outputMode &&
+      state.castDevice?.udn === udn && state.currentTrack === currentTrack &&
+      state.zoneEpoch === zoneEpoch && state.castSeq === castSeq &&
+      state.castControlSeq === castControlSeq && !state.castPending && !state.castControlPending;
+  }
+
+  async function adopt(session, merged, { attach = false, isCurrent = sessionGuard() } = {}) {
     const queue = queueFromSession(merged.ids);
     const index = merged.index;
     if (!queue[index] || queue[index].id !== session.track_id) return false;
-    const before = { current: state.currentTrack, epoch: state.zoneEpoch, castSeq: state.castSeq };
-    if (queue[index].placeholder) await loadEntry(queue[index]);
-    // The user acted while the track's details loaded: their action stands.
-    if (state.currentTrack !== before.current || state.zoneEpoch !== before.epoch
-        || state.castSeq !== before.castSeq || state.castPending || state.castControlPending
-        || (attach && userTookOver)) return false;
+    if (queue[index].placeholder) {
+      const before = currentQueue();
+      await loadEntry(queue[index]);
+      const after = currentQueue();
+      if (before && (!after || !sameIds(before.ids, after.ids) || before.repeat !== after.repeat ||
+                     before.index !== after.index)) return false;
+    }
+    if (!isCurrent() || (attach && userTookOver)) return false;
     if (attach) {
       state.outputMode = 'cast';
       state.castDevice = { udn: session.udn, name: session.name, type: 'cast', id: session.udn };
@@ -324,38 +344,43 @@
   }
 
   let seenSkips = '';
+  let seenSessionError = '';
   let resyncing = false; // the last post was refused (409): no second immediate retry
   let busy = false;
   let resumePending = false;
 
   function reportSkips(session) {
     const signature = JSON.stringify(session.skipped || []);
-    if (signature === seenSkips) return;
-    seenSkips = signature;
-    if ((session.skipped || []).length && typeof showToast === 'function') {
+    if (signature !== seenSkips && (session.skipped || []).length && typeof showToast === 'function') {
       showToast(`Skipped ${session.skipped.length} unplayable track(s) in the queue`, 6000);
     }
-    if (session.error && typeof showToast === 'function') showToast(session.error, 6000);
+    seenSkips = signature;
+    const error = session.media_error || session.error;
+    const errorKey = error ? JSON.stringify([session.udn, session.track_id, error]) : '';
+    if (error && errorKey !== seenSessionError && typeof showToast === 'function') {
+      showToast(error, 6000);
+    }
+    seenSessionError = errorKey;
   }
 
   async function sync() {
-    if (busy) return;
+    if (busy || outputChanges) return;
     busy = true;
     try {
+      const isCurrent = sessionGuard();
       if (!isCastZone() || !state.castDevice) {
         // A fresh page: reattach to a session still playing or paused.
         if (userTookOver || state.currentTrack) return;
         const session = await getJson('/api/bridge/session');
-        if (session && session.active && !session.idle && !userTookOver && !state.currentTrack
-            && await adopt(session, reconcile(null, null, session), { attach: true })) agree(session.udn, session);
+        if (session && session.active && !session.idle && isCurrent() && !userTookOver
+            && await adopt(session, reconcile(null, null, session), { attach: true, isCurrent })) agree(session.udn, session);
         return;
       }
       const udn = state.castDevice.udn;
       const session = await getJson(`/api/bridge/session/${udn}`);
-      if (!session) return;
+      if (!session || !isCurrent()) return;
       if (session.active) reportSkips(session);
-      if (state.castPending || state.castControlPending) return; // our own request decides
-      const ours = base && base.udn === udn ? base : null;
+      let ours = base && base.udn === udn ? base : null;
       if (!session.active || session.idle) {
         if (ours && ours.revision !== null && !released) release();
         if (!session.active) base = null; // nothing left to edit against
@@ -367,15 +392,20 @@
       // return even if the queue did not change; never issue another cast.
       if (resumePending) {
         const local = currentQueue();
-        if (!await adopt(session, reconcile(ours, local, session))) return;
+        const merged = reconcile(ours, local, session);
+        if (!await adopt(session, merged, { isCurrent })) return;
         resumePending = false;
         released = false;
         agree(udn, session);
+        ours = base;
+        if (merged.conflict && typeof showToast === 'function') {
+          showToast('The queue was changed on another device: showing that version', 5000);
+        }
       }
       const current = state.currentTrack ? state.currentTrack.id : null;
       if (released) {
         // Playing again (Play on the renderer, or another device's cast): follow it afresh.
-        if (await adopt(session, reconcile(ours, current === null ? null : queueFor(current), session))) {
+        if (await adopt(session, reconcile(ours, current === null ? null : queueFor(current), session), { isCurrent })) {
           released = false;
           agree(udn, session);
         }
@@ -387,7 +417,7 @@
         const local = current === null ? null : queueFor(current);
         const merged = reconcile(ours, local, session);
         if (session.track_id !== current) {
-          if (!await adopt(session, merged)) return;
+          if (!await adopt(session, merged, { isCurrent })) return;
         } else {
           applyQueue(merged, local);
         }
@@ -405,11 +435,13 @@
       // timeout; this sync stays busy meanwhile, so nothing else is sent, and
       // once unlocked the edit goes again as a new request against the
       // revision current by then.
+      const isCurrentPost = sessionGuard();
       const { status, answer } = await within(realFetch, `/api/bridge/queue/${udn}`, {
         method: 'POST',
         headers: headers({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ track_id: session.track_id, ...queue, expected_revision: base.revision }),
       }, async response => ({ status: response.status, answer: await response.json().catch(() => null) }));
+      if (!isCurrentPost()) return;
       const conflicted = status === 409;
       if (status === 200) {
         if (answer && answer.success) base = { udn, revision: answer.revision, ids: queue.ids, repeat: queue.repeat };
@@ -417,12 +449,17 @@
         setTimeout(sync, 0); // a change from elsewhere came first: merge it now (once; then every SYNC_MS)
       } else if (status === 403 && answer && answer.code === 'admin_password_required') {
         // Velvet's own dialog (one at a time, shared with its other requests).
-        if (typeof ensureAdminSession === 'function' && await ensureAdminSession()) {
+        const unlocked = typeof ensureAdminSession === 'function' && await ensureAdminSession();
+        if (!isCurrentPost()) return;
+        if (unlocked) {
           setTimeout(sync, 0);
         } else {
           // Cancelled: the edit is dropped, and the page shows the bridge's
           // queue and repeat again, so nothing is left to send or ask about.
-          applyQueue(reconcile(null, null, session), queue);
+          const latest = currentQueue();
+          if (!latest || !sameIds(latest.ids, queue.ids) || latest.index !== queue.index ||
+              latest.repeat !== queue.repeat) return;
+          applyQueue(reconcile(null, null, session), latest);
           if (typeof showToast === 'function') showToast('Queue change not saved: administrator access is needed', 5000);
         }
       }
