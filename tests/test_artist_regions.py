@@ -81,6 +81,19 @@ class ArtistRegionTests(unittest.TestCase):
         self.assertEqual(classify(['蘇慧倫', '苏慧伦'], []), 'taiwan')
         self.assertEqual(classify(['黃浩詩'], []), 'hongkong')
 
+    def test_reviewed_artists_leave_other(self):
+        self.assertEqual(classify(['C AllStar'], []), 'hongkong')
+        self.assertEqual(classify(['J.Sheon'], []), 'taiwan')
+        self.assertEqual(classify(['J. Sheon'], []), 'taiwan')
+        self.assertEqual(classify(['88rising'], []), 'west')
+
+    def test_homonymous_names_need_the_identified_release(self):
+        self.assertEqual(classify(['Gem'], [], ['Gemini.bp']), 'hongkong')
+        self.assertEqual(classify(['Gem'], [], ['Unrelated Release']), 'unknown')
+        self.assertEqual(classify(['Angie'], [], ['One Hour']), 'taiwan')
+        self.assertEqual(classify(['Angie'], [], ['Different Single']), 'unknown')
+        self.assertEqual(classify(['K'], [], ['POP/STARS']), 'unknown')
+
     def test_no_roster_entry_claims_two_regions(self):
         # _CURATED is built as a dict comprehension over an ordered list, so a
         # name listed in two regions silently resolves to whichever comes last.

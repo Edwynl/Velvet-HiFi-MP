@@ -62,7 +62,9 @@ _NAMES = {
                 '|晴小瑶|杨树人|杨默依Moi|潘成|烟|程响|罗一舟|葉斯淳|蒋坤炜|趙馨玥|钟琳涵|闭文思'
                 '|陈一豪|陈小满|陈琪东|雲汐|黄俊涵'
                 '|云汐|傅菁|叶斯淳|宋沛Matty|岑先生|杨泽霖|皮卡潘|秦岚|许佳豪'
-                '|DENZEL丹泽|何洁|張含韻|王錚亮|譚維維|赵馨玥|鄒麗珍|陳楚生',
+                '|DENZEL丹泽|何洁|張含韻|王錚亮|譚維維|赵馨玥|鄒麗珍|陳楚生'
+                '|CHENG JIA JIA|Curley G|Finn L|Lil Ghost小鬼|PROME普罗米|Zii|伊格赛听|孙露|曹軒賓|李岱昆'
+                '|许馨文|郭聪明|银河快递 (Galaxy Express)|阿魯阿卓',
     'hongkong': '邓紫棋|鄧紫棋|G.E.M.|陈奕迅|陳奕迅|Eason Chan|张学友|張學友|Jacky Cheung|刘德华|劉德華|Andy Lau|张国荣|張國榮|Leslie Cheung|王菲|Faye Wong|Beyond|陈慧娴|陳慧嫻|Priscilla Chan|李克勤|Hacken Lee|容祖儿|容祖兒|Joey Yung|梅艳芳|梅艷芳|Anita Mui|谭咏麟|譚詠麟|Alan Tam|林忆莲|林憶蓮|Sandy Lam|陈柏宇|陳柏宇|Jason Chan|石詠莉|石咏莉|Sukie S'
                 '|林子祥|陳百強|Danny Chan|黎瑞恩|陳潔儀|歌莉雅|Goalpha|薛凱琪|Fiona Sit|薛凯琪'
                 '|林奕匡|Phil Lam|林奕匡 (Phil Lam)|鍾鎮濤|Kenny Bee|鄭融|Stephanie Cheng|關心妍'
@@ -87,7 +89,9 @@ _NAMES = {
                 '|Edan 吕爵安|Ian 陈卓贤|JC 陈咏桐|Jer 柳应廷|Sabrina cheung 张蔓莎|Sukie S 石咏莉'
                 '|专家Dickson|卫兰|应昌佑|张敬轩|李彩桦|杜文泽|温拿乐队|王灏儿|雷有辉|黄凯逸 (Zelos Wong)'
                 '|孫涵|廖頴琛|李文曦|梁業|黃浩琳|何卓彥'
-                '|何卓彦|孙涵|廖颕琛|梁业|黄浩琳',
+                '|何卓彦|孙涵|廖颕琛|梁业|黄浩琳'
+                '|C AllStar|193|Chantel Yiu|Jan Curious|JNYBeatz|Kaitlyn 林君蓮|Keung To|Kerryta|ONE PROMISE'
+                '|Soni GDJYB|Super Girls|Supper Moment|Tiab|Yoyo Sham|肥仔@ERROR|許恩怡',
     'taiwan': '周杰伦|周杰倫|Jay Chou|蔡依林|Jolin Tsai|张惠妹|張惠妹|A-Mei|五月天|Mayday|陶喆|David Tao|邓丽君|鄧麗君|Teresa Teng|张雨生|張雨生|张宇|張宇|伍佰|罗大佑|羅大佑|李宗盛|刘若英|劉若英|Rene Liu|苏打绿|蘇打綠|Sodagreen|鱼丁糸|魚丁糸|Oaeen|戴爱玲|戴愛玲|Ailing Dai|Princess Ai|棉花糖|katncandix2|蔡琴|田馥甄|Hebe Tien'
               '|王若琳|Joanna Wang|許茹芸|Valen Hsu|丁噹|丁噹 (Della)|陳綺貞 (Cheer Chen)|A-Lin|A-lin 黃麗玲|黃麗玲'
               '|張信哲|张信哲|Jeff Chang|范逸臣|王羽佳|Yuja Wang|柯有倫|Alan Kuo|徐若瑄|Vivian Hsu'
@@ -121,7 +125,8 @@ _NAMES = {
               '|谢沛恩|貝克小姐Miss Bac.|郑智化|郭采洁|郭靜|陈妍希|陈宇祥|陈绮贞 (Cheer Chen)'
               '|陳彥允|陳華|韦礼安|黄玠玮|蔡秋凤|J HALL 這好|吳霏|李玉璽'
               '|J HALL 这好|JUD 陈泳希|吕士轩|吴汶芳|吴霏|曾静玟|朱俐静|李唯枫|李玉玺|梁心颐'
-              '|熊猫堂ProducePandas|苏芮|贝克小姐Miss Bac.|郭静|陈彦允',
+              '|熊猫堂ProducePandas|苏芮|贝克小姐Miss Bac.|郭静|陈彦允'
+              '|China Blue|GOATER|J.Sheon|Juice Boy|MIXER Sheng Hao|Shou|琳誼',
     'japan': '玉置浩二|Koji Tamaki|安全地帯|安全地带|Anzen Chitai|宇多田ヒカル|Hikaru Utada|中島美嘉|中岛美嘉|Mika Nakashima|浜崎あゆみ|Ayumi Hamasaki|米津玄師|Kenshi Yonezu|藤井風|Fujii Kaze|YOASOBI|Ado|Official髭男dism|高瀬統也|Toya Takase|TakaseToya|坂本龍一|坂本龙一|Ryuichi Sakamoto|波多野裕介|MARiA (美依礼芽)',
     'korea': 'BIGBANG|BIGBANG (빅뱅)|BTS|防弹少年团|防彈少年團|BLACKPINK|TWICE|NAYEON|IU|아이유|李知恩|G-DRAGON|태양|TAEYANG|NewJeans|aespa|LE SSERAFIM|IVE|Red Velvet|少女时代|少女時代|Girls’ Generation|Girls\' Generation|SHINee|EXO|2NE1|SEVENTEEN',
 }
@@ -189,19 +194,44 @@ _WEST_NAMES += ('|Ariana Grande|Travis Scott|AYLIVA|Daniela Andrade|Geza Anda|Li
                 '|Phat|PulseArc|Raphaël Pichon|Rhys Rutherford|SAAY|Sixtus|Slapshat'
                 '|Soul Secret Agency|Springhead|Stef Aranas|Synapson|The English Concert'
                 '|The Tallis Scholars|Theodore Platt|Tiffany Stringer|Timmy McKeever'
-                '|Tudor Iustin Andrei')
+                '|Tudor Iustin Andrei'
+                '|1999 WRITE THE FUTURE|22Bullets|88rising|A L L I E|Alan Walker|Aloys Kontarsky|Anyma'
+                '|Atjazz|Aziz Harun|Bobby Womack|Crash Adams Freestyles|Dénes Várjon|Diljit Dosanjh'
+                '|Emily Mei|Eunike Tanzil|Holly Macve|J.Tajor|Jade LeMac|James Seah|Jan Lisiecki'
+                '|Jean-Claude Vanden Eynden|Jon Langston|Jvke|Karl Engel|Kygo|Laufey|Lavinia Meijer'
+                '|Layla Sania|Leonard Hokanson|Logan Michael|Maddox Batson|Malia|Mark Ronson'
+                '|Meredi|Misha Omar|Mitchell Tenpenny|Nicolas Economou|Paris Hilton|Quavo'
+                '|Raphaël Jouan|Sam I|Saison|sean leon|Silk Sonic|Skaiwater|Stevie Wonder|Stormzy'
+                '|SWAVAY|Te Vaka|Tropkillaz|Young Thug|ZAYN')
 _NORTH_NAMES = 'ITZY|李承铉'
 _NORTH_NAMES += ('|Minnie|ATEEZ|EVERGLOW|JEON SOMI|Hera Hyesang Park|Seong-Jin Cho'
                  '|YUJU|Gunho|Lee Seung Chul|Lim Jae Beum|MOON haewon|Eric Nam|Daesung'
-                 '|T.O.P|GD X TAEYANG|Doyi Lee|KiiiKiii|Billlie')
+                 '|T.O.P|GD X TAEYANG|Doyi Lee|KiiiKiii|Billlie'
+                 '|AVOKID|BIG Naughty|claire hau|DAWN|entoy|GD|h3re|Hearts2Hearts|HEYOON|Microdot|Monsta X|Nowz'
+                 '|Yong Uck Kim|ZICO')
 _JP_NAMES = ('|Kajiura Yuki|梶浦由記|Joe Hisaishi|久石譲|Kinokoteikoku|Ken Ara'
-             '|Nobuyuki Tsujii|Midori|Tokyo String Quartet|Yugo')
+             '|Nobuyuki Tsujii|Midori|Tokyo String Quartet|Yugo|Awich|Hirofumi Fukai|Kazuki Yamada|XG')
 
 _CURATED = {
     _key(name): region
     for region, names in list(_NAMES.items()) + [('west', _WEST_NAMES), ('korea', _NORTH_NAMES),
                                             ('japan', _JP_NAMES)]
     for name in names.split('|')
+}
+
+# Match a release by its album artist when the display name can belong to
+# another act. Do not apply these spellings as global aliases.
+_RELEASE_REGIONS = {
+    (_key(name), _key(title)): region
+    for name, title, region in (
+        ('3p', '做爱做的事', 'west'),
+        ('Angie', 'One Hour', 'taiwan'),
+        ('CL', 'Alpha', 'korea'),
+        ('Gem', 'Gemini.bp', 'hongkong'),
+        ('Kayla', '111', 'korea'),
+        ('Lay', 'LIT', 'mainland'),
+        ('Mero', 'Sie weiß (feat. Mero)', 'west'),
+    )
 }
 
 # Ordered narrow-to-broad: the first matching region wins for a release, and a
@@ -237,7 +267,7 @@ _LABELS = (
 )
 
 
-def classify(names, releases):
+def classify(names, releases, release_titles=()):
     # The first name is the row's display name: the spelling the library
     # settled on after the aliases were gathered. It settles the shelf on
     # its own, because an alias can be a name another artist also uses
@@ -245,9 +275,16 @@ def classify(names, releases):
     # a tie between the display name and such an alias would push a singer
     # the roster can place back into Other.
     if names:
-        display = _CURATED.get(_key(names[0]))
+        display_key = _key(names[0])
+        display = _CURATED.get(display_key)
         if display:
             return display
+        release_regions = {
+            region for title in release_titles
+            if (region := _RELEASE_REGIONS.get((display_key, _key(title))))
+        }
+        if len(release_regions) == 1:
+            return release_regions.pop()
     curated = {_CURATED[_key(name)] for name in names if _key(name) in _CURATED}
     if len(curated) == 1:
         return curated.pop()
@@ -287,6 +324,8 @@ def artist_region_map(db):
         if row['artist_id'] in names:
             names[row['artist_id']].append(row['name'])
     releases = defaultdict(list)
-    for row in db.execute('SELECT artist_id,label,genre FROM albums WHERE artist_id IS NOT NULL'):
+    titles = defaultdict(list)
+    for row in db.execute('SELECT artist_id,title,label,genre FROM albums WHERE artist_id IS NOT NULL'):
         releases[row['artist_id']].append((row['label'], row['genre']))
-    return {id: classify(aliases, releases[id]) for id, aliases in names.items()}
+        titles[row['artist_id']].append(row['title'])
+    return {id: classify(aliases, releases[id], titles[id]) for id, aliases in names.items()}
