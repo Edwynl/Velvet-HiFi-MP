@@ -64,6 +64,11 @@ class ArtistRegionTests(unittest.TestCase):
                          'taiwan')
         self.assertEqual(classify(['Sukie S 石詠莉'], []), 'hongkong')
 
+    def test_licensed_foreign_act_is_not_filed_by_its_chinese_licensee(self):
+        # Blake 是英国古典跨界组合，专辑 Together 由金牌大风（Gold Typhoon China）
+        # 在中国发行。只看厂牌会把他判进 Mainland，名单必须压过发行证据。
+        self.assertEqual(classify(['Blake'], [('Gold Typhoon China', 'Pop, Rock')]), 'west')
+
     def test_psyp_is_the_mainland_rapper_not_the_korean_artist(self):
         # PSY.P 是成都 CDC 厂牌的说唱歌手杨俊逸（Higher Brothers 成员），
         # 名字和韩国歌手 PSY 相近，但不是同一个人，也不能落在韩国货架。

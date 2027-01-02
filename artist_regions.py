@@ -203,6 +203,9 @@ _WEST_NAMES += ('|Ariana Grande|Travis Scott|AYLIVA|Daniela Andrade|Geza Anda|Li
                 '|Meredi|Misha Omar|Mitchell Tenpenny|Nicolas Economou|Paris Hilton|Quavo'
                 '|Raphaël Jouan|Sam I|Saison|sean leon|Silk Sonic|Skaiwater|Stevie Wonder|Stormzy'
                 '|SWAVAY|Te Vaka|Tropkillaz|Young Thug|ZAYN')
+# Blake 是英国古典跨界三人组，专辑 Together 由金牌大风（Gold Typhoon China）在中国
+# 发行，单看厂牌会落到 Mainland。名单压过发行证据：他们属于 International。
+_WEST_NAMES += '|Blake'
 _NORTH_NAMES = 'ITZY|李承铉'
 _NORTH_NAMES += ('|Minnie|ATEEZ|EVERGLOW|JEON SOMI|Hera Hyesang Park|Seong-Jin Cho'
                  '|YUJU|Gunho|Lee Seung Chul|Lim Jae Beum|MOON haewon|Eric Nam|Daesung'
